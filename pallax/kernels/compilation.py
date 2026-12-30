@@ -269,6 +269,20 @@ class _PallaxJit:
             self._nested_jitted.clear_cache()
         self._warm_called = False
 
+    def _clear_cache(self) -> None:
+        self.clear_cache()
+
+    def _cache_size(self) -> int:
+        total = 0
+        if self._jitted is not None and hasattr(self._jitted, "_cache_size"):
+            total += int(self._jitted._cache_size())
+        if self._nested_jitted is not None and hasattr(self._nested_jitted, "_cache_size"):
+            total += int(self._nested_jitted._cache_size())
+        return total
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._get_jitted(), name)
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if _contains_tracer(args) or (kwargs and _contains_tracer(kwargs)):
             return self._get_nested_jitted()(*args, **kwargs)

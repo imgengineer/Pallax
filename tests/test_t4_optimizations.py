@@ -77,10 +77,12 @@ def test_pallax_jit_top_level_nested_vmap_and_grad() -> None:
     g = jax.grad(lambda y: f(y, scale=2.0))(x)
     np.testing.assert_allclose(np.asarray(g), np.array([4.0, 8.0, 12.0], dtype=np.float32), atol=1e-5)
 
-    # lower / trace / clear_cache compatibility
+    # lower / trace / _cache_size / clear_cache compatibility
+    assert f._cache_size() >= 1
     lowered = f.lower(x, scale=2.0)
     assert lowered is not None
     f.clear_cache()
+    assert f._cache_size() == 0
     np.testing.assert_allclose(float(f(x, scale=2.0)), 28.0, atol=1e-5)
 
 
