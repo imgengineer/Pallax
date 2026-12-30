@@ -31,6 +31,7 @@ from .common import (
     _run_pcg_linear_solve,
     _unpack_sym_3x3,
     _unpack_sym_6x6,
+    _with_highest_matmul_precision,
 )
 
 
@@ -42,6 +43,7 @@ from .common import (
     ),
     donate_argnames=("Rs_init", "ts_init", "pts_init", "cam_u_init"),
 )
+@_with_highest_matmul_precision
 def _run_ba_lm_caspar_gpu(
     Rs_init,
     ts_init,

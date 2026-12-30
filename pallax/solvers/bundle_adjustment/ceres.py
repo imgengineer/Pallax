@@ -34,6 +34,7 @@ from .common import (
     _run_pcg_linear_solve,
     _unpack_sym_3x3,
     _unpack_sym_6x6,
+    _with_highest_matmul_precision,
 )
 
 
@@ -47,6 +48,7 @@ from .common import (
     ),
     donate_argnames=("Rs_init", "ts_init", "pts_init", "cam_u_init"),
 )
+@_with_highest_matmul_precision
 def _run_ba_lm_gpu(
     Rs_init,
     ts_init,
@@ -381,8 +383,26 @@ def _run_ba_lm_gpu(
 
                 if use_sparse_schur:
                     # Exact O(nnz) within-track upper-triangular Schur assembly with FP64 accumulation
-                    # (eliminates ~98% zero-multiplication in dense chunked W @ W^T on 256-512 cam scenes!)
-                    WV_m_s = jnp.einsum("mik,mkj->mij", Wp_m_s, V_inv_s[obs_pt])
+                    # (eliminates ~98% zero-multiplication in dense chunked W @ W^T on 256-512 cam scenes!).
+                    # Explicit 3-term FMAs preserve full 23-bit IEEE FP32 on Ampere+ (avoiding 10-bit TF32)
+                    # and eliminate tiny batched 6x3@3x3 / 6x3@3x6 cuBLAS GEMM launches.
+                    V_obs_s = V_inv_s[obs_pt]
+                    WV_m_s = (
+                        Wp_m_s[:, :, 0:1] * V_obs_s[:, 0:1, :]
+                        + Wp_m_s[:, :, 1:2] * V_obs_s[:, 1:2, :]
+                        + Wp_m_s[:, :, 2:3] * V_obs_s[:, 2:3, :]
+                    )
+
+                    def _sparse_pair_block(m1_c, m2_c, w_p):
+                        a_c = WV_m_s[m1_c]
+                        b_c = Wp_m_s[m2_c]
+                        blk = (
+                            a_c[:, :, 0:1] * b_c[:, None, :, 0]
+                            + a_c[:, :, 1:2] * b_c[:, None, :, 1]
+                            + a_c[:, :, 2:3] * b_c[:, None, :, 2]
+                        )
+                        return blk * w_p[:, None, None]
+
                     S_pp_half = _accumulate_sparse_schur_upper(
                         pair_m1,
                         pair_m2,
@@ -390,10 +410,7 @@ def _run_ba_lm_gpu(
                         obs_pose_idx,
                         (N_pose, N_pose, 6, 6),
                         dtype,
-                        lambda m1_c, m2_c, w_p: (
-                            jnp.einsum("mik,mjk->mij", WV_m_s[m1_c], Wp_m_s[m2_c])
-                            * w_p[:, None, None]
-                        ),
+                        _sparse_pair_block,
                         weight_dtype=sdtype,
                     )
                     S_pp_half_mat = jnp.transpose(S_pp_half, (0, 2, 1, 3)).reshape(D_pose, D_pose)
@@ -409,10 +426,17 @@ def _run_ba_lm_gpu(
                             WV_intr_pt[:, :, None, :] * W_intr_pt_acc[:, None, :, :],
                             axis=(0, 3),
                         ).astype(dtype)
+                        Wp_d = Wp_m_s.astype(dtype)
+                        WVi_obs = WV_intr_pt[obs_pt].astype(dtype)
+                        S_pi_m = (
+                            Wp_d[:, :, 0:1] * WVi_obs[:, None, :, 0]
+                            + Wp_d[:, :, 1:2] * WVi_obs[:, None, :, 1]
+                            + Wp_d[:, :, 2:3] * WVi_obs[:, None, :, 2]
+                        )
                         S_pi = (
                             jnp.zeros((N_pose, 6, D_intr), dtype=dtype)
                             .at[obs_pose_idx]
-                            .add(jnp.einsum("mik,mdk->mid", Wp_m_s.astype(dtype), WV_intr_pt[obs_pt].astype(dtype)))
+                            .add(S_pi_m)
                             .reshape(D_pose, D_intr)
                         )
                         W_Vinv_WT = jnp.concatenate(
@@ -791,6 +815,7 @@ def _run_ba_lm_gpu(
     static_argnames=("has_intr", "is_brown_conrady"),
     donate_argnames=("Rs_init", "ts_init", "pts_init", "cam_u_init"),
 )
+@_with_highest_matmul_precision
 def _run_ba_lm_matrix_free_gpu(
     Rs_init,
     ts_init,

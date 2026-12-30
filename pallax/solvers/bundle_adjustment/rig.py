@@ -29,6 +29,7 @@ from .common import (
     _project_brown_conrady_fast,
     _robust_loss_and_weight,
     _run_pcg_linear_solve,
+    _with_highest_matmul_precision,
 )
 
 
@@ -128,6 +129,7 @@ def _compute_rig_obs_jacobians_batch(
     static_argnames=("use_cholesky", "is_brown_conrady"),
     donate_argnames=("fRs_init", "fts_init", "sRs_init", "sts_init", "pts_init"),
 )
+@_with_highest_matmul_precision
 def _run_rig_ba_lm_gpu(
     fRs_init,
     fts_init,

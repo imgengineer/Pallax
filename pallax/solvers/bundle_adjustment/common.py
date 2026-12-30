@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 from typing import List, Optional, Tuple
 
 import jax
@@ -27,6 +28,17 @@ from pallax.geometry.se3 import (
 )
 from pallax.geometry.triangulation import _inv_sym_3x3
 from pallax.types import BAOuterState, LMInnerState, PCGState
+
+
+def _with_highest_matmul_precision(fn):
+    """Trace a JIT body with ``Precision.HIGHEST`` so Ampere+ GPUs avoid 10-bit TF32 in BA."""
+
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        with jax.default_matmul_precision("highest"):
+            return fn(*args, **kwargs)
+
+    return _wrapped
 
 
 @dataclass
