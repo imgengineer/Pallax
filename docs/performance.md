@@ -10,13 +10,14 @@
 
 | 优化技术 | 对应模块 | 收益说明 |
 | --- | --- | --- |
-| **Pallas Mosaic GPU 自定义核函数**（`plgpu.kernel`） | [`pallax/kernels/mosaic/`](../pallax/kernels/mosaic/) | 替代 Triton 的现代化 CUDA 核（兼容 `sm_75`–`sm_120`）：2D 可分离高斯模糊（`0.386 ms`）、4 行寄存器分块 3D DoG 极值（`0.696 ms`）、Sampson/H/PnP MSAC 评分、Split-Row Top-2 匹配核与 CASPAR Schur 核 |
+| **Pallas Mosaic GPU 自定义核函数**（`plgpu.kernel`） | [`pallax/kernels/mosaic/`](../pallax/kernels/mosaic/) | 替代 Triton 的现代化 CUDA 核（兼容 `sm_75`–`sm_120`）：2D 可分离高斯模糊、4 行寄存器分块 3D DoG 极值、Sampson/H/PnP MSAC 评分、Split-Row Top-2 匹配核、CASPAR Schur 核，以及 **Lane 语义 + 内联 PTX 单核融合 PatchMatch MVS**（`mosaic_mvs_eval_cost_pair`） |
+| **编译期与运行时调优**（`pallax_jit`） | [`compilation.py`](../pallax/kernels/compilation.py)、[`runtime.py`](../pallax/kernels/runtime.py) | 在非 cuBLAS GPU 热路径禁用 XLA 自动调优（`xla_gpu_autotune_level=0`）并自动暂停冷追踪 GC（`paused_gc`），支持嵌套 `jit`/`vmap`/`grad` 自动剥离选项与固定内存分片（`pinned_host_sharding`） |
 | **融合 SDPA 注意力**（`jax.nn.dot_product_attention`） | [`runtime.py`](../pallax/kernels/runtime.py)、[`dino.py`](../pallax/nn/dino.py)、[`lightglue.py`](../pallax/nn/lightglue.py)、[`romav2/`](../pallax/nn/romav2/) | 原生 `(B, T, N, H)` 布局省去每层 4 次张量转置；Ampere+ 自动启用 cuDNN FlashAttention，T4/CPU 自动使用 XLA SDPA |
 | **神经前端真 Batch 化与向量化后处理** | [`superpoint.py`](../pallax/nn/superpoint.py)、[`aliked.py`](../pallax/nn/aliked.py)、[`lightglue.py`](../pallax/nn/lightglue.py)、[`romav2/`](../pallax/nn/romav2/)、[`pipeline.py`](../pallax/pipeline.py) | LightGlue `match_pairs_gpu(batch_size=8)`、`ALIKED`/`SuperPoint` 批处理、`RoMaV2JAX` 批量编解码与匹配、NumPy `lexsort` 分层采样与整数哈希快速轨迹合并 |
-| **异步预取与分桶批量验证** | [`dataloader.py`](../pallax/data/dataloader.py)、[`batch_verify.py`](../pallax/geometry/two_view/batch_verify.py) | Google Grain + OpenCV 并行解码与异步 GPU SIFT 重叠；双视图几何验证接入统一分桶 `verify_image_pairs_batch` |
-| **FP16 纹理融合 PatchMatch MVS** | [`pallax/dense/mvs/`](../pallax/dense/mvs/) | FP16 灰度纹理将 HBM/L2 带宽减半；`donate_argnums` 原地缓冲捐赠更新法线与深度；寄存器级在线 Top-K 比较交换 |
+| **异步预取、解码复用与 I/O 重叠** | [`dataloader.py`](../pallax/data/dataloader.py)、[`undistort.py`](../pallax/geometry/undistort.py)、[`colmap.py`](../pallax/io/colmap.py)、[`mvs/io.py`](../pallax/dense/mvs/io.py) | Stage-1 解码 RGB 缓存直接复用于 Stage-5 去畸变（零重复 JPEG 解码）；结构化 NumPy 批量 COLMAP 读写与 256 项 Jet LUT 深度预览；稠密图落盘与 GPU Poisson 网格化并发重叠 |
+| **单核融合 Lane+PTX PatchMatch MVS** | [`mosaic/mvs.py`](../pallax/kernels/mosaic/mvs.py)、[`pallax/dense/mvs/`](../pallax/dense/mvs/) | 单 `LoweringSemantics.Lane` 核融合全部 `S` 个源视角、SMEM 驻留双边权重、纹理缓存 `ld.global.nc` 双线性采样、1 步 Newton-Raphson `rcp` 与寄存器 Top-K，T4 实测 MVS 提速 **6.0×**（`4.86 s → 0.81 s`）且零拷贝直连立体融合 |
 | **无矩阵 JVP/VJP 与 CASPAR Schur-PCG BA** | [`pallax/solvers/bundle_adjustment/`](../pallax/solvers/bundle_adjustment/) | 消除 `(M, 2, 6)` 与 `(M, 2, 15)` 显式雅可比矩阵分配（峰值显存降约 7×），与 Cholesky 解误差 `< 1e-4 px`；同时支持 COLMAP 4.2 `caspar` GPU PCG 后端 |
-| **4× 粗粒度分桶 + XLA 与 `.jaxaot` 缓存** | [`buckets.py`](../pallax/kernels/buckets.py)、[`aot_cache.py`](../pallax/kernels/aot_cache.py) | 冷编译缩短 `-43.5 s`，新进程热盘启动（`44.47 s`）已快于官方 C++ COLMAP（`51.13 s`），`.jaxaot` 反序列化仅需 `4.0 ms` |
+| **4× 粗粒度分桶 + XLA 与 `.jaxaot` 缓存** | [`buckets.py`](../pallax/kernels/buckets.py)、[`aot_cache.py`](../pallax/kernels/aot_cache.py) | 冷编译降至 `127.2 s`，新进程热盘启动（`27.46 s`）比官方 C++ COLMAP（`51.13 s`）快 **1.86×**，`.jaxaot` 反序列化仅需 `4.0 ms` |
 | **多 GPU `jax.sharding` SPMD** | [`distributed.py`](../pallax/kernels/distributed.py) | 在多卡 `Mesh("data")` 上自动分片 SIFT、匹配、验证、去畸变与 MVS |
 | **Disk-LRU 流式缓存** | [`mvs/runner.py`](../pallax/dense/mvs/runner.py)、[`fusion.py`](../pallax/dense/fusion.py) | `MVSConfig.cache_size_gb` / `FusionConfig.cache_size_gb` 限制 500+ 视角稠密重建的 RAM/VRAM 峰值 |
 
@@ -24,19 +25,19 @@
 
 ## 实测基准 1：Sceaux Castle 对比官方 COLMAP 4.2.1 CUDA（Tesla T4）
 
-数据集：OpenMVG **Sceaux Castle**（`11 × 2832×2128` 实拍单反，`SIMPLE_RADIAL`，`SIFT max_image_size=1200, max_num_features=4096`，`MVS max_image_size=480, window_radius=2, window_step=2, num_iterations=5, geom_consistency=True`）。复现脚本：[`benchmarks/benchmark_vs_colmap.py`](../benchmarks/benchmark_vs_colmap.py)。
+数据集：OpenMVG **Sceaux Castle**（`11 × 2832×2128` 实拍单反，`SIMPLE_RADIAL`，`SIFT max_image_size=1200, max_num_features=4096`，`MVS max_image_size=480, window_radius=2, window_step=2, num_iterations=5, multiscale=True, geom_consistency=True`）。复现脚本：[`benchmarks/benchmark_vs_colmap.py`](../benchmarks/benchmark_vs_colmap.py)。
 
 | 流水线阶段 | `Pallax` 冷启动 | `Pallax` 热盘启动 | `Pallax` 稳态（Inc） | `Pallax` 稳态（GLOMAP） | 官方 COLMAP 4.2.1 CUDA | 稳态相对官方加速 |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| 特征提取（SIFT） | 31.82 s | 13.61 s | **1.21 s** | 1.23 s | 4.78 s | **快 3.94×** |
-| 匹配 + 几何验证 | 44.02 s | 7.01 s | **1.31 s** | 1.33 s | 1.36 s | **快 1.04×** |
-| 增量式 SfM（含 BA） | 83.60 s | 12.27 s | **3.15 s** | — | 7.33 s | **快 2.33×** |
-| 全局式 SfM（GLOMAP） | — | — | — | **2.09 s** | 5.20 s | **快 2.49×** |
-| 图像去畸变 | 2.22 s | 1.33 s | **1.00 s** | **1.00 s** | 8.41 s | **快 8.38×** |
-| PatchMatch MVS（光度+几何） | 28.03 s | 6.50 s | 3.78 s | **3.66 s** | 11.89 s | **快 3.25×** |
-| 稠密点云融合 | 2.82 s | 0.54 s | **0.30 s** | 0.34 s | 1.23 s | **快 4.06×** |
-| Poisson 网格化（3D cuFFT） | 3.54 s | 1.24 s | **0.99 s** | **0.99 s** | 16.14 s | **快 16.3×** |
-| **端到端总耗时** | **198.62 s** | **44.47 s** | **13.12 s** | **12.77 s** | **51.13 s** | **快 4.00×** |
+| 特征提取（SIFT） | 26.37 s | 8.22 s | 0.59 s | **0.55 s** | 4.78 s | **快 8.6×** |
+| 匹配 + 几何验证 | 34.03 s | 5.81 s | 0.42 s | **0.40 s** | 1.36 s | **快 3.4×** |
+| 增量式 SfM（含 BA） | 30.51 s | 6.08 s | **1.03 s** | — | 7.33 s | **快 7.1×** |
+| 全局式 SfM（GLOMAP） | — | — | — | **0.63 s** | 5.20 s | **快 8.2×** |
+| 图像去畸变 | 3.11 s | 0.43 s | **0.07 s** | 0.09 s | 8.41 s | **快 117×** |
+| PatchMatch MVS（光度+几何） | 18.91 s | 4.84 s | **0.81 s** | 0.82 s | 11.89 s | **快 14.7×** |
+| 稠密点云融合 | 5.41 s | 0.66 s | **0.09 s** | **0.09 s** | 1.23 s | **快 13.9×** |
+| Poisson 网格化（3D cuFFT） | 8.04 s | 0.76 s | **0.12 s** | 0.16 s（+`0.33 s` Delaunay） | 16.14 s | **快 139×** |
+| **端到端总耗时** | **127.21 s** | **27.46 s** | **3.77 s** | **3.34 s** | **51.13 s** | **快 15.3×** |
 
 ### 与官方 COLMAP 4.2.1 位姿一致性（Sim(3) 对齐）
 

@@ -25,6 +25,34 @@ def is_gpu_backend() -> bool:
         return False
 
 
+@lru_cache(maxsize=4)
+def pinned_host_sharding(device: jax.Device | None = None):
+    """Return a JAX ``pinned_host`` NamedSharding for DMA-accelerated H2D copies, or ``None``."""
+    if not is_gpu_backend():
+        return None
+    try:
+        dev = device if device is not None else jax.devices()[0]
+        if dev.platform != "gpu":
+            return None
+        mesh = jax.sharding.Mesh(np.array([dev]), ("host",))
+        return jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec(), memory_kind="pinned_host"
+        )
+    except Exception:
+        return None
+
+
+def put_pinned_host(tree, device: jax.Device | None = None):
+    """Stage NumPy array(s) in page-locked host memory on GPU (no-op fallback on CPU)."""
+    sh = pinned_host_sharding(device)
+    if sh is None:
+        return tree
+    try:
+        return jax.device_put(tree, sh)
+    except Exception:
+        return tree
+
+
 def configure_jax_runtime(
     enable_x64: bool = True,
     cache_dir: str | Path | None = None,

@@ -1041,8 +1041,11 @@ def rebuild_database(path: str | Path):
     with TemporaryDirectory(dir=db_path.parent) as tmp:
         staged = Path(tmp) / db_path.name
         with ColmapDatabase(staged) as db:
+            db.conn.execute("PRAGMA synchronous = OFF;")
+            db.conn.execute("PRAGMA journal_mode = MEMORY;")
             yield db
             db.commit()
+            db.conn.execute("PRAGMA journal_mode = DELETE;")
             if db_path.exists():
                 with closing(sqlite3.connect(db_path, timeout=0)) as target:
                     db.conn.backup(target, progress=check_lock)

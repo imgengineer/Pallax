@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import partial
 import os
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -20,8 +19,9 @@ from pallax.geometry.camera import (
     unproject_keypoints_chunked,
 )
 from pallax.config import DataLoaderConfig
-from pallax.data.dataloader import has_opencv, iter_undistort_images, list_image_paths
+from pallax.data.dataloader import UndistortImageSample, has_opencv, iter_undistort_images, list_image_paths
 from pallax.io.colmap import Reconstruction, RegisteredImage, write_reconstruction
+from pallax.kernels.compilation import pallax_jit
 
 
 @dataclass
@@ -71,7 +71,7 @@ def _bilinear_sample_rgb_u8(
     return jnp.clip(jnp.round(out), 0.0, 255.0).astype(jnp.uint8)
 
 
-@partial(jax.jit, static_argnames=("out_h", "out_w"))
+@pallax_jit(static_argnames=("out_h", "out_w"))
 def _undistort_rgb_gpu(
     rgb_in: jnp.ndarray,
     src_unified: jnp.ndarray,
@@ -127,7 +127,7 @@ def _undistort_rgb_gpu(
     return rgb_u8, gray_f
 
 
-@partial(jax.jit, static_argnames=("out_h", "out_w"))
+@pallax_jit(static_argnames=("out_h", "out_w"))
 def _undistort_rgb_batch_gpu(
     rgbs_in: jnp.ndarray,
     src_unifieds: jnp.ndarray,
@@ -423,13 +423,19 @@ def undistort_reconstruction(
     max_image_size: int = 800,
     output_dir: Optional[str | Path] = None,
     loader_config: Optional[DataLoaderConfig] = None,
+    cached_rgbs: Optional[Dict[int, np.ndarray]] = None,
 ) -> Dict[int, UndistortedView]:
     """Undistort all registered images on GPU using Grain + OpenCV parallel prefetch & double-buffering."""
     img_root = Path(image_dir)
-    items = [
-        (iid, rec.images[iid].name, img_root / rec.images[iid].name)
-        for iid in sorted(rec.images.keys())
-    ]
+    sorted_ids = sorted(rec.images.keys())
+    cached_samples: List[UndistortImageSample] = []
+    disk_items: List[Tuple[int, str, Path]] = []
+    for iid in sorted_ids:
+        name = rec.images[iid].name
+        if cached_rgbs is not None and iid in cached_rgbs and cached_rgbs[iid] is not None:
+            cached_samples.append(UndistortImageSample(image_id=iid, name=name, rgb=cached_rgbs[iid]))
+        else:
+            disk_items.append((iid, name, img_root / name))
     decode_max = int(round(max_image_size * 1.45)) if max_image_size > 0 else 0
 
     views: Dict[int, UndistortedView] = {}
@@ -503,7 +509,12 @@ def undistort_reconstruction(
     def _chunk_cap(src_h: int, src_w: int) -> int:
         return _undistort_chunk_cap(src_h, src_w)
 
-    for sample in iter_undistort_images(items, decode_max_size=decode_max, config=loader_config):
+    def _iter_all_samples():
+        yield from cached_samples
+        if disk_items:
+            yield from iter_undistort_images(disk_items, decode_max_size=decode_max, config=loader_config)
+
+    for sample in _iter_all_samples():
         iid = sample.image_id
         reg = rec.images[iid]
         cam = rec.cameras[reg.camera_id]
@@ -678,7 +689,7 @@ def undistort_reconstruction(
     return views
 
 
-@partial(jax.jit, static_argnames=("out_h", "out_w"))
+@pallax_jit(static_argnames=("out_h", "out_w"))
 def _rectify_rgb_gpu(
     rgb_in: jnp.ndarray,
     src_unified: jnp.ndarray,

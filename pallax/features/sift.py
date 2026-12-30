@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
@@ -26,6 +26,7 @@ import numpy as np
 
 from pallax.config import DataLoaderConfig, SiftConfig
 from pallax.data.dataloader import decode_image_opencv, decode_mask_opencv, iter_undistort_images
+from pallax.kernels.compilation import pallax_jit
 from pallax.kernels.mosaic import (
     build_sift_descriptor_cell_tables,
     mosaic_dog_extrema_3d,
@@ -124,8 +125,7 @@ def _compute_gradients(gauss_stack: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarr
     return gx, gy
 
 
-@partial(
-    jax.jit,
+@pallax_jit(
     static_argnames=(
         "octave_resolution",
         "max_candidates",
@@ -519,7 +519,7 @@ def _prepare_sift_base_impl(
     return mosaic_separable_blur_2d_dynamic(img, w_init)
 
 
-@partial(jax.jit, static_argnames=("upsample_2x",))
+@pallax_jit(static_argnames=("upsample_2x",))
 def _prepare_sift_base_jax(
     img: jnp.ndarray,
     upsample_2x: bool,
@@ -620,8 +620,7 @@ def _build_and_extract_octave_impl(
     return kpts_oct, descs_oct, scores_oct, valid_oct, next_base
 
 
-@partial(
-    jax.jit,
+@pallax_jit(
     static_argnames=(
         "octave_resolution",
         "max_candidates",
@@ -752,8 +751,7 @@ def _compact_sift_octaves_impl(
     )
 
 
-@partial(
-    jax.jit,
+@pallax_jit(
     static_argnames=("max_num_features", "use_scale_key", "keep_mode", "grid_cols", "grid_rows"),
 )
 def _compact_sift_octaves_single_jax(
@@ -795,8 +793,7 @@ def _compact_sift_octaves_single_jax(
     )
 
 
-@partial(
-    jax.jit,
+@pallax_jit(
     static_argnames=("max_num_features", "use_scale_key", "keep_mode", "grid_cols", "grid_rows"),
 )
 def _compact_sift_octaves_batch_jax(
@@ -934,8 +931,7 @@ def _extract_sift_fused_impl(
     )
 
 
-@partial(
-    jax.jit,
+@pallax_jit(
     static_argnames=(
         "upsample_2x",
         "octave_resolution",
@@ -1009,8 +1005,7 @@ def _extract_sift_compact_single_jax(
     )
 
 
-@partial(
-    jax.jit,
+@pallax_jit(
     static_argnames=(
         "upsample_2x",
         "octave_resolution",
@@ -1086,7 +1081,7 @@ def _extract_sift_compact_batch_jax(
     )(imgs, orig_w, orig_h, scale_x, scale_y, margin_x, margin_y)
 
 
-@partial(jax.jit, static_argnames=("pad_h", "pad_w"))
+@pallax_jit(static_argnames=("pad_h", "pad_w"))
 def _sanitize_and_pad_gray_jax(img: jnp.ndarray, pad_h: int, pad_w: int) -> jnp.ndarray:
     """On-device float32 NaN sanitization + optional edge bucket padding (2D or 3D batch)."""
     x = jnp.nan_to_num(img.astype(jnp.float32), nan=0.0, posinf=1.0, neginf=0.0)
@@ -1413,7 +1408,7 @@ def extract_sift_from_gray(
     )
 
 
-@partial(jax.jit, static_argnames=("upsample_2x",))
+@pallax_jit(static_argnames=("upsample_2x",))
 def _prepare_sift_base_batch_jax(
     imgs: jnp.ndarray,
     upsample_2x: bool,
@@ -1423,8 +1418,7 @@ def _prepare_sift_base_batch_jax(
     return jax.vmap(lambda im: _prepare_sift_base_impl(im, upsample_2x, w_init))(imgs)
 
 
-@partial(
-    jax.jit,
+@pallax_jit(
     static_argnames=(
         "octave_resolution",
         "max_candidates",

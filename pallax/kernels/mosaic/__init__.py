@@ -63,6 +63,7 @@ from .geometry import (
     mosaic_sampson_msac_scores,
 )
 from .mvs import (
+    mosaic_mvs_eval_cost_pair,
     mosaic_mvs_precompute_ref_bilateral,
     mosaic_mvs_propagate_planes_8nb,
 )
@@ -113,6 +114,7 @@ __all__ = [
     "mosaic_local_correlation_nhwc",
     "mosaic_match_descriptors_top2",
     "mosaic_match_descriptors_top2_tensorcore",
+    "mosaic_mvs_eval_cost_pair",
     "mosaic_mvs_precompute_ref_bilateral",
     "mosaic_mvs_propagate_planes_8nb",
     "mosaic_pnp_msac_scores",

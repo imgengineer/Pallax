@@ -199,13 +199,29 @@ def _tier_has_tensorcore_ops(tier: str) -> bool:
     return False
 
 
+def _resolve_ad_tracer_types() -> Tuple[type, ...]:
+    """Collect JAX forward/reverse autodiff tracer classes (``JVPTracer``, ``LinearizeTracer``)."""
+    found: list[type] = []
+    for mod_path in ("jax.interpreters.ad", "jax._src.interpreters.ad"):
+        try:
+            mod = __import__(mod_path, fromlist=["JVPTracer", "LinearizeTracer"])
+        except Exception:
+            continue
+        for name in ("JVPTracer", "LinearizeTracer"):
+            cls = getattr(mod, name, None)
+            if isinstance(cls, type) and cls not in found:
+                found.append(cls)
+    return tuple(found)
+
+
+_AD_TRACER_TYPES: Tuple[type, ...] = _resolve_ad_tracer_types()
+
+
 def _is_ad_tracing(*arrs) -> bool:
-    """Return True if any input is a JAX autodiff JVPTracer (triggers exact XLA fallback)."""
-    jvp_cls = getattr(getattr(jax, "interpreters", None), "ad", None)
-    jvp_tracer = getattr(jvp_cls, "JVPTracer", None)
-    if jvp_tracer is None:
+    """Return True if any input is a JAX autodiff tracer (triggers exact XLA fallback)."""
+    if not _AD_TRACER_TYPES:
         return False
-    return any(isinstance(a, jvp_tracer) for a in arrs if a is not None)
+    return any(isinstance(a, _AD_TRACER_TYPES) for a in arrs if a is not None)
 
 
 def _sm75_max(a, b):
@@ -227,3 +243,174 @@ def _sm75_floor_i32(x):
     """``sm_75``-safe scalar/vector floor to ``int32`` (no ``floor`` primitive in Mosaic GPU)."""
     t = x.astype(jnp.int32)
     return jnp.where(x < t.astype(jnp.float32), t - jnp.int32(1), t)
+
+
+# ---------------------------------------------------------------------------
+# Lane-semantics Mosaic GPU & sm_75-verified inline PTX helpers (splatax-style)
+# ---------------------------------------------------------------------------
+
+try:
+    from jax.experimental.mosaic import gpu as mgpu
+    from jaxlib.mlir import ir as _mlir_ir
+    from jaxlib.mlir.dialects import llvm as _mlir_llvm, vector as _mlir_vec
+
+    _HAS_INLINE_MGPU = (
+        plgpu is not None
+        and hasattr(plgpu, "inline_mgpu")
+        and hasattr(plgpu, "RefType")
+        and hasattr(plgpu, "CompilerParams")
+        and hasattr(plgpu, "LoweringSemantics")
+    )
+except Exception:  # pragma: no cover
+    mgpu = None
+    _mlir_ir = None
+    _mlir_llvm = None
+    _mlir_vec = None
+    _HAS_INLINE_MGPU = False
+
+if _HAS_INLINE_MGPU:
+    REF_RO = plgpu.RefType(write=False)
+    REF_WO = plgpu.RefType(read=False)
+    REF_RW = plgpu.RefType()
+    LANE_COMPILER_PARAMS = plgpu.CompilerParams(
+        reduction_scratch_bytes=0,
+        lowering_semantics=plgpu.LoweringSemantics.Lane,
+    )
+else:  # pragma: no cover
+    REF_RO = None
+    REF_WO = None
+    REF_RW = None
+    LANE_COMPILER_PARAMS = None
+
+
+def has_inline_mgpu() -> bool:
+    """Return True if Mosaic GPU ``LoweringSemantics.Lane`` + ``inline_mgpu`` PTX is available."""
+    return _HAS_INLINE_MGPU and has_mosaic_gpu()
+
+
+def inline_mgpu(*, arg_types, return_type=()):
+    """``plgpu.inline_mgpu`` wrapper automatically returning ``()`` for void ``Lane`` bodies."""
+
+    def _decorate(fn):
+        def _body(ctx, *args):
+            res = fn(ctx, *args)
+            return () if res is None else res
+
+        return plgpu.inline_mgpu(arg_types=arg_types, return_type=return_type)(_body)
+
+    return _decorate
+
+
+def extract_splat_scalar(fa):
+    """Extract a scalar MLIR ``ir.Value`` from a ``WG_SPLAT`` FragmentedArray or 1-element vector."""
+    val = fa.registers.item() if hasattr(fa, "registers") else fa
+    if _mlir_ir is not None and isinstance(val.type, _mlir_ir.VectorType):
+        return _mlir_vec.extract(val, static_position=[0], dynamic_position=[])
+    return val
+
+
+def ptx_rcp_approx(val):
+    """Fast hardware approximate reciprocal ``rcp.approx.ftz.f32`` (``sm_75+`` SFU)."""
+    return mgpu.utils.inline_ptx(
+        "rcp.approx.ftz.f32 $0, $1;", val, result_types=_mlir_ir.F32Type.get()
+    )
+
+
+def ptx_rcp_nr1(val):
+    """Full 24-bit FP32 reciprocal via ``rcp.approx.ftz.f32`` + 1 Newton-Raphson FMA step (``sm_75+``)."""
+    return mgpu.utils.inline_ptx(
+        "{ .reg .f32 r, e; rcp.approx.ftz.f32 r, $1; neg.f32 e, $1; fma.rn.f32 e, e, r, 0f3f800000; fma.rn.f32 $0, r, e, r; }",
+        val,
+        result_types=_mlir_ir.F32Type.get(),
+    )
+
+
+def ptx_rsqrt_approx(val):
+    """Fast hardware approximate reciprocal square root ``rsqrt.approx.ftz.f32`` (``sm_75+`` SFU)."""
+    return mgpu.utils.inline_ptx(
+        "rsqrt.approx.ftz.f32 $0, $1;", val, result_types=_mlir_ir.F32Type.get()
+    )
+
+
+def ptx_sqrt_approx(val):
+    """Fast hardware approximate square root ``sqrt.approx.f32`` (``sm_75+`` SFU)."""
+    return mgpu.utils.inline_ptx(
+        "sqrt.approx.f32 $0, $1;", val, result_types=_mlir_ir.F32Type.get()
+    )
+
+
+def ptx_ex2_approx(val):
+    """Fast hardware approximate base-2 exponential ``ex2.approx.ftz.f32`` (``sm_75+`` SFU)."""
+    return mgpu.utils.inline_ptx(
+        "ex2.approx.ftz.f32 $0, $1;", val, result_types=_mlir_ir.F32Type.get()
+    )
+
+
+def ptx_abs_f32(val):
+    """Hardware ``abs.f32`` (``sm_75+``)."""
+    return mgpu.utils.inline_ptx("abs.f32 $0, $1;", val, result_types=_mlir_ir.F32Type.get())
+
+
+def ptx_min_f32(a, b):
+    """``sm_75``-safe hardware ``min.f32`` (never emits ``sm_80+`` ``min.NaN.f32``)."""
+    return mgpu.utils.inline_ptx(
+        "min.f32 $0, $1, $2;", a, b, result_types=_mlir_ir.F32Type.get()
+    )
+
+
+def ptx_max_f32(a, b):
+    """``sm_75``-safe hardware ``max.f32`` (never emits ``sm_80+`` ``max.NaN.f32``)."""
+    return mgpu.utils.inline_ptx(
+        "max.f32 $0, $1, $2;", a, b, result_types=_mlir_ir.F32Type.get()
+    )
+
+
+def ptx_fma_f32(a, b, c):
+    """Hardware fused multiply-add ``fma.rn.f32`` (``sm_75+``)."""
+    return mgpu.utils.inline_ptx(
+        "fma.rn.f32 $0, $1, $2, $3;", a, b, c, result_types=_mlir_ir.F32Type.get()
+    )
+
+
+def ptx_ld_global_nc_f16_as_f32(g_ir, off_i64):
+    """Read-only texture-cached ``ld.global.nc.u16`` + ``cvt.f32.f16`` load from FP16 GMEM."""
+    i16 = _mlir_ir.IntegerType.get_signless(16)
+    f32 = _mlir_ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = _mlir_llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [off_i64],
+        [-2147483648],
+        i16,
+        _mlir_llvm.GEPNoWrapFlags.none,
+    )
+    return _mlir_llvm.inline_asm(
+        f32,
+        [g_ptr],
+        "{ .reg .b16 h; ld.global.nc.u16 h, [$1]; cvt.f32.f16 $0, h; }",
+        "=f,l",
+        has_side_effects=False,
+    )
+
+
+def ptx_ld_global_nc_f32(g_ir, off_i64):
+    """Read-only texture-cached ``ld.global.nc.f32`` load from FP32 GMEM."""
+    f32 = _mlir_ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = _mlir_llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [off_i64],
+        [-2147483648],
+        f32,
+        _mlir_llvm.GEPNoWrapFlags.none,
+    )
+    return _mlir_llvm.inline_asm(
+        f32,
+        [g_ptr],
+        "ld.global.nc.f32 $0, [$1];",
+        "=f,l",
+        has_side_effects=False,
+    )
+

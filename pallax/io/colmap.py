@@ -154,6 +154,16 @@ def write_cameras_text(cameras: Dict[int, Camera], path: str | Path) -> None:
 
 _IMG_PT2D_DTYPE = np.dtype([("x", "<f8"), ("y", "<f8"), ("pid", "<i8")])
 _TRACK_ELEM_DTYPE = np.dtype([("iid", "<u4"), ("kidx", "<u4")])
+_PT3D_HDR_DTYPE = np.dtype(
+    [
+        ("pid", "<u8"),
+        ("xyz", "<f8", (3,)),
+        ("rgb", "u1", (3,)),
+        ("err", "<f8"),
+        ("n_trk", "<u8"),
+    ],
+    align=False,
+)
 _IMG_HDR_STRUCT = struct.Struct("<I4d3dI")
 _PT3D_HDR_STRUCT = struct.Struct("<Q3d3BdQ")
 
@@ -170,6 +180,7 @@ def write_images_text(images: Dict[int, RegisteredImage], path: str | Path) -> N
         "#   POINTS2D[] as (X, Y, POINT3D_ID)",
         f"# Number of images: {len(images)}, mean observations per image: {mean_obs:.2f}",
     ]
+    fmt_pt = "{:.6f} {:.6f} {}".format
     for iid in sorted(images.keys()):
         img = images[iid]
         q0, q1, q2, q3 = (float(v) for v in img.qvec)
@@ -179,37 +190,40 @@ def write_images_text(images: Dict[int, RegisteredImage], path: str | Path) -> N
             f"{t0:.10g} {t1:.10g} {t2:.10g} {img.camera_id} {img.name}"
         )
         xys_arr = np.asarray(img.xys, dtype=np.float64)
-        xs = xys_arr[:, 0].tolist() if xys_arr.shape[0] > 0 else []
-        ys = xys_arr[:, 1].tolist() if xys_arr.shape[0] > 0 else []
-        pids = np.asarray(img.point3D_ids, dtype=np.int64).tolist()
-        lines.append(" ".join(f"{x:.6f} {y:.6f} {pid}" for x, y, pid in zip(xs, ys, pids)))
+        if xys_arr.shape[0] > 0:
+            xs = xys_arr[:, 0].tolist()
+            ys = xys_arr[:, 1].tolist()
+            pids = np.asarray(img.point3D_ids, dtype=np.int64).tolist()
+            lines.append(" ".join(map(fmt_pt, xs, ys, pids)))
+        else:
+            lines.append("")
     _atomic_write_text(path, "\n".join(lines) + "\n")
 
 
 def write_points3D_text(points3D: Dict[int, Point3D], path: str | Path) -> None:
-    mean_len = (
-        np.mean([len(p.image_ids) for p in points3D.values()]) if points3D else 0.0
-    )
+    pts = [points3D[pid] for pid in sorted(points3D.keys())]
+    n_pts = len(pts)
+    mean_len = (sum(len(p.image_ids) for p in pts) / n_pts) if n_pts else 0.0
     lines = [
         "# 3D point list with one line of data per point:",
         "#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)",
-        f"# Number of points: {len(points3D)}, mean track length: {mean_len:.4f}",
+        f"# Number of points: {n_pts}, mean track length: {mean_len:.4f}",
     ]
-    for pid in sorted(points3D.keys()):
-        p = points3D[pid]
-        x, y, z = float(p.xyz[0]), float(p.xyz[1]), float(p.xyz[2])
-        r, g, b = int(p.rgb[0]), int(p.rgb[1]), int(p.rgb[2])
-        track_str = " ".join(
-            f"{int(iid)} {int(kidx)}"
-            for iid, kidx in zip(
-                np.asarray(p.image_ids, dtype=np.int64).tolist(),
-                np.asarray(p.point2D_idxs, dtype=np.int64).tolist(),
+    if n_pts > 0:
+        fmt_trk = "{} {}".format
+        append = lines.append
+        for p in pts:
+            xyz = p.xyz
+            rgb = p.rgb
+            x, y, z = xyz.tolist() if hasattr(xyz, "tolist") else xyz
+            r, g, b = rgb.tolist() if hasattr(rgb, "tolist") else rgb
+            iids = p.image_ids.tolist() if hasattr(p.image_ids, "tolist") else p.image_ids
+            kidxs = p.point2D_idxs.tolist() if hasattr(p.point2D_idxs, "tolist") else p.point2D_idxs
+            track_str = " ".join(map(fmt_trk, iids, kidxs))
+            append(
+                f"{p.point3D_id} {x:.10g} {y:.10g} {z:.10g} "
+                f"{int(r)} {int(g)} {int(b)} {p.error:.6g} {track_str}"
             )
-        )
-        lines.append(
-            f"{p.point3D_id} {x:.10g} {y:.10g} {z:.10g} "
-            f"{r} {g} {b} {p.error:.6g} {track_str}"
-        )
     _atomic_write_text(path, "\n".join(lines) + "\n")
 
 
@@ -475,44 +489,45 @@ def write_points3D_binary(points3D: Dict[int, Point3D], path: str | Path) -> Non
         _atomic_write_bytes(path, struct.pack("<Q", 0))
         return
 
-    iids_list = [np.asarray(p.image_ids, dtype=np.int32) for p in pts]
-    kidxs_list = [np.asarray(p.point2D_idxs, dtype=np.int32) for p in pts]
-    lens = [int(a.shape[0]) for a in iids_list]
+    iids_list = [p.image_ids for p in pts]
+    kidxs_list = [p.point2D_idxs for p in pts]
+    lens = [len(a) for a in iids_list]
     total_trk = sum(lens)
+
+    hdr = np.empty(n_pts, dtype=_PT3D_HDR_DTYPE)
+    hdr["pid"] = np.fromiter((p.point3D_id for p in pts), dtype="<u8", count=n_pts)
+    hdr["xyz"] = np.asarray([p.xyz for p in pts], dtype="<f8")
+    hdr["rgb"] = np.asarray([p.rgb for p in pts], dtype="u1")
+    hdr["err"] = np.fromiter((p.error for p in pts), dtype="<f8", count=n_pts)
+    hdr["n_trk"] = np.asarray(lens, dtype="<u8")
+    hdr_mv = memoryview(hdr.tobytes())
+    hdr_sz = _PT3D_HDR_DTYPE.itemsize
+
     if total_trk > 0:
         all_trk = np.empty(total_trk, dtype=_TRACK_ELEM_DTYPE)
         all_trk["iid"] = np.concatenate(iids_list)
         all_trk["kidx"] = np.concatenate(kidxs_list)
-        trk_bytes = all_trk.tobytes()
+        trk_mv = memoryview(all_trk.tobytes())
     else:
-        trk_bytes = b""
-    trk_mv = memoryview(trk_bytes)
+        trk_mv = memoryview(b"")
 
-    chunks = [struct.pack("<Q", n_pts)]
-    append = chunks.append
-    pack_hdr = _PT3D_HDR_STRUCT.pack
-    off = 0
-    for p, n_trk in zip(pts, lens):
-        x, y, z = p.xyz.tolist() if hasattr(p.xyz, "tolist") else p.xyz
-        r, g, b = p.rgb.tolist() if hasattr(p.rgb, "tolist") else p.rgb
-        append(
-            pack_hdr(
-                int(p.point3D_id),
-                float(x),
-                float(y),
-                float(z),
-                int(r),
-                int(g),
-                int(b),
-                float(p.error),
-                n_trk,
-            )
-        )
+    out = bytearray(8 + hdr_sz * n_pts + 8 * total_trk)
+    out[0:8] = struct.pack("<Q", n_pts)
+    dst = 8
+    h_off = 0
+    t_off = 0
+    for n_trk in lens:
+        h_nxt = h_off + hdr_sz
+        out[dst : dst + hdr_sz] = hdr_mv[h_off:h_nxt]
+        dst += hdr_sz
+        h_off = h_nxt
         if n_trk > 0:
-            nxt = off + 8 * n_trk
-            append(trk_mv[off:nxt])
-            off = nxt
-    _atomic_write_bytes(path, b"".join(chunks))
+            t_bytes = 8 * n_trk
+            t_nxt = t_off + t_bytes
+            out[dst : dst + t_bytes] = trk_mv[t_off:t_nxt]
+            dst += t_bytes
+            t_off = t_nxt
+    _atomic_write_bytes(path, out)
 
 
 def read_points3D_binary(path: str | Path) -> Dict[int, Point3D]:
@@ -530,29 +545,43 @@ def read_points3D_binary(path: str | Path) -> Dict[int, Point3D]:
     hdr_size = _PT3D_HDR_STRUCT.size
     if num_pts * hdr_size > total_len - pos:
         raise ValueError(f"Corrupted points3D header in {p}: claims {num_pts} points in {total_len} bytes")
-    for _ in range(num_pts):
+    if num_pts == 0:
+        return points
+
+    # Preallocate contiguous (N, 3) xyz/rgb slabs and zero-copy empty track views
+    xyz_buf = np.empty((num_pts, 3), dtype=np.float64)
+    rgb_buf = np.empty((num_pts, 3), dtype=np.uint8)
+    empty_i32 = np.zeros((0,), dtype=np.int32)
+    frombuffer = np.frombuffer
+    trk_dtype = _TRACK_ELEM_DTYPE
+    int32_dt = np.int32
+
+    for idx in range(num_pts):
         if pos + hdr_size > total_len:
             raise ValueError(f"Truncated point3D header in {p}")
-        hdr = unpack_hdr(mv, pos)
+        pid, x, y, z, r, g, b, err, track_len = unpack_hdr(mv, pos)
         pos += hdr_size
-        pid = hdr[0]
-        xyz = np.array(hdr[1:4], dtype=np.float64)
-        rgb = np.array(hdr[4:7], dtype=np.uint8)
-        err = float(hdr[7])
-        track_len = hdr[8]
+        xyz_row = xyz_buf[idx]
+        xyz_row[0] = x
+        xyz_row[1] = y
+        xyz_row[2] = z
+        rgb_row = rgb_buf[idx]
+        rgb_row[0] = r
+        rgb_row[1] = g
+        rgb_row[2] = b
         if track_len > 0:
             n_bytes = 8 * track_len
             if n_bytes > total_len - pos:
                 raise ValueError(f"Truncated track payload for point3D {pid} in {p}")
-            trk = np.frombuffer(mv[pos : pos + n_bytes], dtype=_TRACK_ELEM_DTYPE)
+            trk = frombuffer(mv[pos : pos + n_bytes], dtype=trk_dtype)
             pos += n_bytes
-            iids = trk["iid"].astype(np.int32, copy=True)
-            kidxs = trk["kidx"].astype(np.int32, copy=True)
+            iids = trk["iid"].astype(int32_dt, copy=True)
+            kidxs = trk["kidx"].astype(int32_dt, copy=True)
         else:
-            iids = np.zeros((0,), dtype=np.int32)
-            kidxs = np.zeros((0,), dtype=np.int32)
+            iids = empty_i32.copy()
+            kidxs = empty_i32.copy()
         points[pid] = Point3D(
-            point3D_id=pid, xyz=xyz, rgb=rgb, error=err, image_ids=iids, point2D_idxs=kidxs
+            point3D_id=pid, xyz=xyz_row, rgb=rgb_row, error=float(err), image_ids=iids, point2D_idxs=kidxs
         )
     return points
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
 from typing import Callable, Optional, Tuple
 
 import jax
@@ -12,7 +11,9 @@ import numpy as np
 
 from pallax.dense._common import _bilinear_coords_and_weights
 from pallax.geometry.se3 import safe_normalize
+from pallax.kernels.compilation import pallax_jit
 from pallax.kernels.mosaic import (
+    mosaic_mvs_eval_cost_pair,
     mosaic_mvs_precompute_ref_bilateral,
     mosaic_mvs_propagate_planes_8nb,
 )
@@ -645,6 +646,38 @@ def _evaluate_hypothesis_cost_pair_half(
         fill_arr = jnp.full((H_half, W_half), init_fill, dtype=jnp.float32)
         return fill_arr, fill_arr
 
+    # Fused Mosaic GPU Lane + inline PTX single-kernel fast path (eliminates ~S*side launches & HBM spills)
+    if side >= 3 and (side % 2) == 1:
+        step_i = int(round(col_dxs[1] - col_dxs[0]))
+        if step_i >= 1:
+            fused = mosaic_mvs_eval_cost_pair(
+                depth0,
+                normal0,
+                depth1,
+                normal1,
+                rays,
+                xs_act_i,
+                w_norm_c,
+                w_rhat_c,
+                ref_ok,
+                ref_K,
+                src_grays_c,
+                src_Ks,
+                R_rels,
+                t_rels,
+                src_depths,
+                radius=side // 2,
+                step=step_i,
+                top_k_views=top_k_views,
+                geom_weight=geom_weight,
+                geom_max_cost=geom_max_cost,
+                src_indices=src_indices,
+                src_hws=src_hws,
+                src_valid=src_valid,
+            )
+            if fused is not None:
+                return fused
+
     sentinel = jnp.maximum(jnp.float32(1e6), init_fill * jnp.float32(2.0) + jnp.float32(10.0))
     front_ok0, inv_d0, nx_invD0, ny_invD0 = _prepare_plane_params(depth0, normal0, rays, ref_ok)
     front_ok1, inv_d1, nx_invD1, ny_invD1 = _prepare_plane_params(depth1, normal1, rays, ref_ok)
@@ -1133,10 +1166,7 @@ def _solve_photo_multiscale_core(
     return d_est, n_est, c_est, jnp.median(c_est)
 
 
-@partial(
-    jax.jit,
-    static_argnames=("radius", "step", "top_k_views", "use_geom"),
-)
+@pallax_jit(static_argnames=("radius", "step", "top_k_views", "use_geom"))
 def _patchmatch_solve_view_gpu(
     ref_gray: jnp.ndarray,
     ref_K: jnp.ndarray,
@@ -1268,7 +1298,7 @@ def _patchmatch_photo_view_impl(
     )
 
 
-@jax.jit(static_argnames=("radius", "step", "top_k_views", "use_coarse"))
+@pallax_jit(static_argnames=("radius", "step", "top_k_views", "use_coarse"))
 def _patchmatch_photo_view_gpu(
     ref_gray: jnp.ndarray,
     ref_K: jnp.ndarray,
@@ -1369,7 +1399,7 @@ def _patchmatch_geom_view_impl(
     return d_est, n_est, c_est, jnp.median(c_est)
 
 
-@jax.jit(
+@pallax_jit(
     static_argnames=("radius", "step", "top_k_views"),
     donate_argnames=("init_normal",),  # donate init_normal (never read as cross-view src) for in-place buffer reuse
 )
@@ -1424,7 +1454,7 @@ def _patchmatch_geom_view_gpu(
     )
 
 
-@jax.jit(static_argnames=("use_coarse",))
+@pallax_jit(static_argnames=("use_coarse",))
 def _prepare_mvs_gray_bank_gpu(
     all_grays: jnp.ndarray,
     use_coarse: bool,
@@ -1593,7 +1623,7 @@ def _geom_shared_chunk_body(
     )
 
 
-@jax.jit(static_argnames=("radius", "step", "top_k_views", "use_coarse"))
+@pallax_jit(static_argnames=("radius", "step", "top_k_views", "use_coarse"))
 def _patchmatch_photo_shared_batch_gpu(
     all_grays: jnp.ndarray,      # (V_pool, H, W) shared image pool (zero S-way duplication!)
     ref_pos_b: jnp.ndarray,      # (B_v,) int32 reference indices into all_grays
@@ -1665,7 +1695,7 @@ def _patchmatch_photo_shared_batch_gpu(
     )
 
 
-@jax.jit(
+@pallax_jit(
     static_argnames=("radius", "step", "top_k_views"),
     donate_argnames=("init_normals",),
 )
@@ -1723,7 +1753,7 @@ def _patchmatch_geom_shared_batch_gpu(
     )
 
 
-@jax.jit(static_argnames=("radius", "step", "top_k_views", "use_coarse", "return_cost"))
+@pallax_jit(static_argnames=("radius", "step", "top_k_views", "use_coarse", "return_cost"))
 def _patchmatch_photo_shared_scan_gpu(
     all_grays: jnp.ndarray,         # (V_pool, H, W)
     all_Ks: jnp.ndarray,            # (V_pool, 3, 3)
@@ -1823,7 +1853,7 @@ def _patchmatch_photo_shared_scan_gpu(
     return pd_all, pn_all, None, pmed_all
 
 
-@jax.jit(
+@pallax_jit(
     static_argnames=("radius", "step", "top_k_views"),
     donate_argnames=("init_normals_chunks",),
 )
@@ -1912,7 +1942,7 @@ def _patchmatch_geom_shared_scan_gpu(
     return gd_all, gn_all, gc_all, gmed_all
 
 
-@jax.jit(static_argnames=("radius", "step", "top_k_views", "use_coarse"))
+@pallax_jit(static_argnames=("radius", "step", "top_k_views", "use_coarse"))
 def _patchmatch_photo_group_batch_gpu(
     ref_grays_b: jnp.ndarray,    # (B_v, H, W)
     ref_Ks_b: jnp.ndarray,       # (B_v, 3, 3)
@@ -1953,7 +1983,7 @@ def _patchmatch_photo_group_batch_gpu(
     )(ref_grays_b, ref_Ks_b, src_grays_b, src_Ks_b, R_rels_b, t_rels_b, d_mins, d_maxs, keys_b, src_hws_b, src_valid_b)
 
 
-@jax.jit(
+@pallax_jit(
     static_argnames=("radius", "step", "top_k_views"),
     donate_argnames=("init_normals_b",),
 )

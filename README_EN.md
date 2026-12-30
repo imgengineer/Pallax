@@ -160,15 +160,15 @@ Measured back-to-back in isolated subprocesses on the same **NVIDIA Tesla T4 (`1
 
 | Pipeline Stage | `Pallax` Warm Disk (fresh proc) | `Pallax` Steady-State (Inc) | `Pallax` Steady-State (GLOMAP) | Official COLMAP 4.2.1 CUDA | Best Steady vs COLMAP |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| **Feature Extraction (SIFT + Mosaic GPU)** | 13.61 s | **1.21 s** | 1.23 s | 4.78 s (CUDA) | **3.94× faster** |
-| **Matching + Verification** | 7.01 s | **1.31 s** | 1.33 s | 1.36 s (CUDA) | **1.04× faster** |
-| **Incremental SfM (incl. BA)** | 12.27 s | **3.15 s** | — | 7.33 s (Ceres C++) | **2.33× faster** |
-| **Global SfM (GLOMAP)** | — | — | **2.09 s** | 5.20 s (GLOMAP C++) | **2.49× faster** |
-| **Image Undistortion** | 1.33 s | **1.00 s** | **1.00 s** | 8.41 s | **8.38× faster** |
-| **PatchMatch MVS (FP16 Photo+Geom)** | 6.50 s | 3.78 s | **3.66 s** | 11.89 s (CUDA) | **3.25× faster** |
-| **Stereo Fusion (deduplicated)** | 0.54 s | **0.30 s** | 0.34 s | 1.23 s | **4.06× faster** |
-| **Poisson Meshing (`3D cuFFT`)** | 1.24 s | **0.99 s** | **0.99 s** (+`0.77 s` Delaunay) | 16.14 s (PoissonRecon) | **16.3× faster** |
-| **Total End-to-End (SfM + Dense + Mesh)** | **44.47 s** | **13.12 s** | **12.77 s** | **51.13 s** | **4.00× faster (8/8 sweep)** |
+| **Feature Extraction (SIFT + Mosaic GPU)** | 8.22 s | 0.59 s | **0.55 s** | 4.78 s (CUDA) | **8.6× faster** |
+| **Matching + Verification** | 5.81 s | 0.42 s | **0.40 s** | 1.36 s (CUDA) | **3.4× faster** |
+| **Incremental SfM (incl. BA)** | 6.08 s | **1.03 s** | — | 7.33 s (Ceres C++) | **7.1× faster** |
+| **Global SfM (GLOMAP)** | — | — | **0.63 s** | 5.20 s (GLOMAP C++) | **8.2× faster** |
+| **Image Undistortion (RGB cache reuse)** | 0.43 s | **0.07 s** | 0.09 s | 8.41 s | **117× faster** |
+| **PatchMatch MVS (`Lane`+PTX fused kernel)** | 4.84 s | **0.81 s** | 0.82 s | 11.89 s (CUDA) | **14.7× faster** |
+| **Stereo Fusion (zero-copy GPU-resident)** | 0.66 s | **0.09 s** | **0.09 s** | 1.23 s | **13.9× faster** |
+| **Poisson Meshing (`3D cuFFT`)** | 0.76 s | **0.12 s** | 0.16 s (+`0.33 s` Delaunay) | 16.14 s (PoissonRecon) | **139× faster** |
+| **Total End-to-End (SfM + Dense + Mesh)** | **27.46 s** | **3.77 s** | **3.34 s** | **51.13 s** | **15.3× faster (Cold `127.2 s`)** |
 
 ### Dense PatchMatch MVS Depth Previews
 

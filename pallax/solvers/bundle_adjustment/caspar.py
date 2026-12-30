@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 
 from pallax.geometry.camera import UNIFIED_DIM
+from pallax.kernels.compilation import pallax_jit
 from pallax.kernels.mosaic import (
     mosaic_caspar_tiled_bc_linearize,
     mosaic_caspar_tiled_schur_bwd,
@@ -33,7 +34,7 @@ from .common import (
 )
 
 
-@jax.jit(
+@pallax_jit(
     static_argnames=(
         "has_intr",
         "is_brown_conrady",

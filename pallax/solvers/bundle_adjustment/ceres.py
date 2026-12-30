@@ -7,6 +7,7 @@ import jax.numpy as jnp
 
 import pallax.solvers.bundle_adjustment as _ba_pkg
 from pallax.geometry.camera import UNIFIED_DIM
+from pallax.kernels.compilation import pallax_jit
 from pallax.types import BAOuterState
 from .common import (
     _PROJ_JAC_XC,
@@ -35,7 +36,7 @@ from .common import (
 )
 
 
-@jax.jit(
+@pallax_jit(
     static_argnames=(
         "use_cholesky",
         "has_intr",
@@ -705,7 +706,7 @@ def _run_ba_lm_gpu(
     return fin.Rs, fin.ts, fin.pts, fin.cam_u, init_cost, fin.cost, init_rmse, fin.rmse, fin.it
 
 
-@jax.jit(
+@pallax_jit(
     static_argnames=("has_intr", "is_brown_conrady"),
     donate_argnames=("Rs_init", "ts_init", "pts_init", "cam_u_init"),
 )

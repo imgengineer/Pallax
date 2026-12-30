@@ -16,6 +16,7 @@ from pallax.dense.mvs import DenseViewEstimate, _compute_ray_grid, load_view_mas
 from pallax.geometry.se3 import safe_normalize
 from pallax.geometry.undistort import UndistortedView
 from pallax.kernels.buckets import coarse_bucket_size, pad_array
+from pallax.kernels.compilation import pallax_jit
 
 
 @dataclass
@@ -293,10 +294,10 @@ def _fuse_single_view_impl(
     return xyz_fused, nrm_fused, count_out, src_flat_all
 
 
-_fuse_single_view_gpu = jax.jit(_fuse_single_view_impl, static_argnames=("stride",))
+_fuse_single_view_gpu = pallax_jit(_fuse_single_view_impl, static_argnames=("stride",))
 
 
-@jax.jit
+@pallax_jit
 def _fuse_views_batch_gpu(
     ref_depths: jnp.ndarray,
     ref_normals: jnp.ndarray,
@@ -580,7 +581,7 @@ def _fuse_and_compact_chunk_core(
     return new_state, gsd_b
 
 
-@jax.jit(static_argnames=("stride", "use_bbox", "use_dedup", "use_mask", "compute_gsd", "enable_vox"))
+@pallax_jit(static_argnames=("stride", "use_bbox", "use_dedup", "use_mask", "compute_gsd", "enable_vox"))
 def _fuse_single_chunk_fused_gpu(
     bank: FusionViewBank,
     src_pos_all: jnp.ndarray,              # (V, S) int32
@@ -695,7 +696,7 @@ def _fuse_single_chunk_fused_gpu(
     return xo, no, ro, co, n_out, did_vox, eff_voxel
 
 
-@jax.jit(static_argnames=("P_cap", "stride", "use_bbox", "use_dedup", "use_mask", "compute_gsd"))
+@pallax_jit(static_argnames=("P_cap", "stride", "use_bbox", "use_dedup", "use_mask", "compute_gsd"))
 def _fuse_all_chunks_scan_gpu(
     bank: FusionViewBank,
     ref_pos_chunks: jnp.ndarray,     # (N_c, B_v) int32
@@ -761,7 +762,7 @@ def _fuse_all_chunks_scan_gpu(
     return jax.lax.scan(_scan_body, init_state, tuple(xs_list))
 
 
-@jax.jit(
+@pallax_jit(
     static_argnames=("stride", "use_bbox", "use_dedup", "use_mask", "compute_gsd"),
     donate_argnames=("state",),
 )
@@ -869,14 +870,14 @@ def _voxel_merge_impl(
     return xyz_out, nrm_out, rgb_out, cnt_max, n_valid_vox
 
 
-_voxel_merge_gpu = jax.jit(_voxel_merge_impl)
-_voxel_merge_donate_gpu = jax.jit(
+_voxel_merge_gpu = pallax_jit(_voxel_merge_impl)
+_voxel_merge_donate_gpu = pallax_jit(
     _voxel_merge_impl,
     donate_argnames=("xyz_pad", "nrm_pad", "rgb_pad", "cnt_pad"),
 )
 
 
-@jax.jit(static_argnames=("B_vox",))
+@pallax_jit(static_argnames=("B_vox",))
 def _slice_and_voxel_merge_gpu(
     xyz_pool: jnp.ndarray,
     nrm_pool: jnp.ndarray,

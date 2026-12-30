@@ -38,26 +38,37 @@ def dense_map_stems(views: Dict[int, UndistortedView]) -> Dict[int, str]:
     return stems
 
 
+def _build_jet_luts() -> tuple[np.ndarray, np.ndarray]:
+    """Precompute 256-entry Jet colormap LUTs (index 0 = invalid black, 1..255 = reversed jet)."""
+    v = np.linspace(1.0, 0.0, 255, dtype=np.float32)
+    r = np.rint(np.clip(1.5 - np.abs(4.0 * v - 3.0), 0.0, 1.0) * 255.0).astype(np.uint8)
+    g = np.rint(np.clip(1.5 - np.abs(4.0 * v - 2.0), 0.0, 1.0) * 255.0).astype(np.uint8)
+    b = np.rint(np.clip(1.5 - np.abs(4.0 * v - 1.0), 0.0, 1.0) * 255.0).astype(np.uint8)
+    lut_rgb = np.zeros((256, 3), dtype=np.uint8)
+    lut_rgb[1:, 0] = r
+    lut_rgb[1:, 1] = g
+    lut_rgb[1:, 2] = b
+    lut_bgr = lut_rgb[:, ::-1].copy()
+    return lut_rgb, lut_bgr
+
+
+_JET_LUT_RGB, _JET_LUT_BGR = _build_jet_luts()
+
+
 def _render_depth_preview_u8(
     depth: np.ndarray, d_min: float, d_max: float, *, bgr: bool = False
 ) -> np.ndarray:
     """Colorize a depth map into a C-contiguous ``(H, W, 3)`` uint8 RGB or BGR preview."""
     d_arr = np.asarray(depth, dtype=np.float32)
-    mask = np.isfinite(d_arr) & (d_arr > 1e-4)
-    d_safe = np.where(mask, d_arr, np.float32(0.0))
-    dm = float(d_min) if np.isfinite(d_min) else 0.0
-    dx = float(d_max) if np.isfinite(d_max) else dm + 1.0
-    inv_span = 1.0 / max(dx - dm, 1e-6)
-    v = 1.0 - np.clip((d_safe - dm) * inv_span, 0.0, 1.0)
-    r = np.clip(1.5 - np.abs(4.0 * v - 3.0), 0.0, 1.0)
-    g = np.clip(1.5 - np.abs(4.0 * v - 2.0), 0.0, 1.0)
-    b = np.clip(1.5 - np.abs(4.0 * v - 1.0), 0.0, 1.0)
-    out = np.empty(d_arr.shape + (3,), dtype=np.uint8)
-    c0, c2 = (b, r) if bgr else (r, b)
-    out[..., 0] = np.where(mask, np.rint(c0 * 255.0), 0.0).astype(np.uint8)
-    out[..., 1] = np.where(mask, np.rint(g * 255.0), 0.0).astype(np.uint8)
-    out[..., 2] = np.where(mask, np.rint(c2 * 255.0), 0.0).astype(np.uint8)
-    return out
+    mask = np.isfinite(d_arr) & (d_arr > np.float32(1e-4))
+    dm = np.float32(d_min if np.isfinite(d_min) else 0.0)
+    dx = np.float32(d_max if np.isfinite(d_max) else float(dm) + 1.0)
+    d_safe = np.where(mask, d_arr, dm)
+    scale = np.float32(254.0 / max(float(dx) - float(dm), 1e-6))
+    t = np.clip((d_safe - dm) * scale, np.float32(0.0), np.float32(254.0))
+    idx = np.where(mask, t.astype(np.uint8) + np.uint8(1), np.uint8(0))
+    lut = _JET_LUT_BGR if bgr else _JET_LUT_RGB
+    return lut[idx]
 
 
 def _save_depth_preview(
@@ -78,6 +89,29 @@ def _save_depth_preview(
     Image.fromarray(rgb_u8).save(out_path, compress_level=1)
 
 
+def materialize_dense_estimates(estimates: Dict[int, DenseViewEstimate]) -> None:
+    """Batch-transfer any device-resident ``jax.Array`` maps in ``estimates`` to host NumPy in-place."""
+    items = [
+        est
+        for est in estimates.values()
+        if not (
+            isinstance(est.depth, np.ndarray)
+            and isinstance(est.normal, np.ndarray)
+            and isinstance(est.cost, np.ndarray)
+        )
+    ]
+    if not items:
+        return
+    import jax
+
+    raw_arrays = [(est.depth, est.normal, est.cost) for est in items]
+    host_arrays = jax.device_get(raw_arrays)
+    for est, (d_h, n_h, c_h) in zip(items, host_arrays):
+        est.depth = np.asarray(d_h, dtype=np.float32)
+        est.normal = np.asarray(n_h, dtype=np.float32)
+        est.cost = np.asarray(c_h, dtype=np.float32)
+
+
 def write_dense_maps(
     workspace: Path,
     views: Dict[int, UndistortedView],
@@ -96,30 +130,7 @@ def write_dense_maps(
 
     meta: Dict[str, object] = {}
     items = [(iid, est) for iid, est in estimates.items() if iid in views]
-    # Batch-transfer any device-resident jax.Array maps once before multithreaded disk writes.
-    need_host = any(
-        not (
-            isinstance(est.depth, np.ndarray)
-            and isinstance(est.normal, np.ndarray)
-            and isinstance(est.cost, np.ndarray)
-        )
-        for _iid, est in items
-    )
-    if need_host and items:
-        import jax
-
-        raw_arrays = [(est.depth, est.normal, est.cost) for _iid, est in items]
-        host_arrays = jax.device_get(raw_arrays)
-        host_map = {
-            iid: (
-                np.asarray(d_h, dtype=np.float32),
-                np.asarray(n_h, dtype=np.float32),
-                np.asarray(c_h, dtype=np.float32),
-            )
-            for (iid, _est), (d_h, n_h, c_h) in zip(items, host_arrays)
-        }
-    else:
-        host_map = None
+    materialize_dense_estimates(estimates)
 
     for iid, est in items:
         v, stem = views[iid], stems[iid]
@@ -140,10 +151,7 @@ def write_dense_maps(
     def _write_one(item: tuple[int, DenseViewEstimate]) -> None:
         iid, est = item
         stem = stems[iid]
-        if host_map is not None:
-            d_arr, n_arr, c_arr = host_map[iid]
-        else:
-            d_arr, n_arr, c_arr = est.depth, est.normal, est.cost
+        d_arr, n_arr, c_arr = est.depth, est.normal, est.cost
         np.save(depths / f"{stem}_depth.npy", d_arr)
         np.save(depths / f"{stem}_cost.npy", c_arr)
         np.save(normals / f"{stem}_normal.npy", n_arr)

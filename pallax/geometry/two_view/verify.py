@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from functools import partial
 from typing import Optional, Tuple
 
 import jax
@@ -16,6 +15,7 @@ from pallax.kernels.buckets import (
     pad_with_mask,
     sample_distinct_indices_from_key,
 )
+from pallax.kernels.compilation import pallax_jit
 from pallax.types import TwoViewRansacState
 from pallax.geometry.camera import FAMILY_SLOT, Camera, unproject_keypoints_chunked
 from pallax.config import MatchConfig, TwoViewConfig
@@ -55,7 +55,7 @@ from .solvers import (
 )
 
 
-@jax.jit
+@pallax_jit
 def _ransac_fundamental_7pt_gpu(
     px1: jnp.ndarray,
     px2: jnp.ndarray,
@@ -82,7 +82,7 @@ def _ransac_fundamental_7pt_gpu(
     return best_F, inliers, best_cost, jnp.sum(inliers.astype(jnp.int32))
 
 
-@jax.jit
+@pallax_jit
 def _lo_polish_fundamental_gpu(
     F_init: jnp.ndarray,
     inliers_init: jnp.ndarray,
@@ -105,7 +105,7 @@ def _lo_polish_fundamental_gpu(
     return jax.lax.fori_loop(0, 3, body, (F_init, inliers_init))
 
 
-@jax.jit
+@pallax_jit
 def _ransac_essential_5pt_gpu(
     uv1: jnp.ndarray,
     uv2: jnp.ndarray,
@@ -139,7 +139,7 @@ def _ransac_essential_5pt_gpu(
     return best_E, inliers, best_cost, jnp.sum(inliers.astype(jnp.int32))
 
 
-@jax.jit
+@pallax_jit
 def _ransac_essential_gpu(
     uv1: jnp.ndarray,
     uv2: jnp.ndarray,
@@ -166,7 +166,7 @@ def _ransac_essential_gpu(
     return best_E, inliers, best_cost, jnp.sum(inliers.astype(jnp.int32))
 
 
-@jax.jit
+@pallax_jit
 def _ransac_homography_gpu(
     px1_u: jnp.ndarray,
     px2_u: jnp.ndarray,
@@ -186,7 +186,7 @@ def _ransac_homography_gpu(
     return best_H, inliers, best_cost, jnp.sum(inliers.astype(jnp.int32))
 
 
-@jax.jit
+@pallax_jit
 def _verify_refined_pose_gpu(
     R_ref, t_ref, E_ref, uv1, uv2, px1_u, px2_u, valid_mask, K1, K2, thresh_sq
 ):
@@ -210,7 +210,7 @@ def _verify_refined_pose_gpu(
     return F_ref, cheiral_ref, med_tri
 
 
-@jax.jit
+@pallax_jit
 def _polish_and_verify_two_view_gpu(
     E_init: jnp.ndarray,
     inliers_init: jnp.ndarray,
@@ -301,38 +301,38 @@ def _polish_and_verify_two_view_gpu(
     return R_out, t_out, E_out, F_out, mask_out, num_e_inliers, n_cheiral_init, n_out, med_out
 
 
-_polish_and_verify_batch_gpu = jax.jit(
+_polish_and_verify_batch_gpu = pallax_jit(
     jax.vmap(
         _polish_and_verify_two_view_gpu,
         in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0, None, None),
     )
 )
 
-_ransac_homography_batch_gpu = jax.jit(
+_ransac_homography_batch_gpu = pallax_jit(
     jax.vmap(
         _ransac_homography_gpu,
         in_axes=(0, 0, 0, 0, None),
     )
 )
 
-_ransac_essential_batch_gpu = jax.jit(
+_ransac_essential_batch_gpu = pallax_jit(
     jax.vmap(_ransac_essential_gpu, in_axes=(0, 0, 0, 0, 0, 0, 0, 0, None))
 )
 
-_ransac_essential_5pt_batch_gpu = jax.jit(
+_ransac_essential_5pt_batch_gpu = pallax_jit(
     jax.vmap(_ransac_essential_5pt_gpu, in_axes=(0, 0, 0, 0, 0, 0, 0, 0, None))
 )
 
-_ransac_fundamental_7pt_batch_gpu = jax.jit(
+_ransac_fundamental_7pt_batch_gpu = pallax_jit(
     jax.vmap(_ransac_fundamental_7pt_gpu, in_axes=(0, 0, 0, 0, None))
 )
 
-_lo_polish_fundamental_batch_gpu = jax.jit(
+_lo_polish_fundamental_batch_gpu = pallax_jit(
     jax.vmap(_lo_polish_fundamental_gpu, in_axes=(0, 0, 0, 0, 0, None))
 )
 
 
-@jax.jit
+@pallax_jit
 def _select_better_essential_batch_gpu(
     E_a: jnp.ndarray,
     in_a: jnp.ndarray,
@@ -364,7 +364,7 @@ def _select_better_essential_batch_gpu(
     return jax.vmap(_one)(E_a, in_a, E_b, in_b, px1_u, px2_u, valid_mask, K1, K2)
 
 
-@partial(jax.jit, static_argnames=("num_iters",))
+@pallax_jit(static_argnames=("num_iters",))
 def _ransac_homography_sampled_batch_gpu(
     px1_b: jnp.ndarray,
     px2_b: jnp.ndarray,
@@ -383,7 +383,7 @@ def _ransac_homography_sampled_batch_gpu(
     return jax.vmap(_one)(px1_b, px2_b, vm_b, n_items_b.astype(jnp.int32), seeds_b.astype(jnp.int32))
 
 
-@partial(jax.jit, static_argnames=("num_iters",))
+@pallax_jit(static_argnames=("num_iters",))
 def _ransac_essential_sampled_batch_gpu(
     uv1_b: jnp.ndarray,
     uv2_b: jnp.ndarray,
@@ -408,7 +408,7 @@ def _ransac_essential_sampled_batch_gpu(
     )
 
 
-@partial(jax.jit, static_argnames=("num_iters",))
+@pallax_jit(static_argnames=("num_iters",))
 def _ransac_essential_5pt_sampled_batch_gpu(
     uv1_b: jnp.ndarray,
     uv2_b: jnp.ndarray,
@@ -433,7 +433,7 @@ def _ransac_essential_5pt_sampled_batch_gpu(
     )
 
 
-@partial(jax.jit, static_argnames=("num_iters",))
+@pallax_jit(static_argnames=("num_iters",))
 def _ransac_fundamental_7pt_sampled_batch_gpu(
     px1_b: jnp.ndarray,
     px2_b: jnp.ndarray,
@@ -452,7 +452,7 @@ def _ransac_fundamental_7pt_sampled_batch_gpu(
     return jax.vmap(_one)(px1_b, px2_b, vm_b, n_items_b.astype(jnp.int32), seeds_b.astype(jnp.int32))
 
 
-@partial(jax.jit, static_argnames=("num_h_iters",))
+@pallax_jit(static_argnames=("num_h_iters",))
 def _wave3_polish_and_homography_batch_gpu(
     E_b: jnp.ndarray,
     in_b: jnp.ndarray,
@@ -522,7 +522,7 @@ def _adaptive_needed_iters_jax(
     return jnp.minimum(jnp.maximum(req, jnp.int32(1)), max_iters)
 
 
-@partial(jax.jit, static_argnames=("round_iters",))
+@pallax_jit(static_argnames=("round_iters",))
 def _adaptive_fundamental_ransac_and_polish_gpu(
     p1: jnp.ndarray,
     p2: jnp.ndarray,
@@ -573,8 +573,7 @@ def _adaptive_fundamental_ransac_and_polish_gpu(
     return _lo_polish_fundamental_gpu(fin.model.astype(dtype), fin.inliers, p1, p2, valid_mask, thresh_sq)
 
 
-@partial(
-    jax.jit,
+@pallax_jit(
     static_argnames=("is_bc", "solver_mode", "round_e_iters", "round_5pt_iters", "round_h_iters"),
 )
 def _verify_two_view_single_fused_gpu(

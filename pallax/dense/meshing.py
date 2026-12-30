@@ -30,6 +30,7 @@ from scipy.spatial import Delaunay, QhullError, cKDTree
 
 from pallax.dense._common import _sort_and_group_quantized_coords
 from pallax.kernels.buckets import bucket_size, coarse_bucket_size, pad_array, pad_with_mask
+from pallax.kernels.compilation import pallax_jit
 from pallax.kernels.runtime import is_gpu_backend
 from pallax.types import PoissonPCGState
 
@@ -170,7 +171,7 @@ def _trilinear_gather_1ch(
     return out
 
 
-@jax.jit(static_argnames=("G",))
+@pallax_jit(static_argnames=("G",))
 def _solve_screened_poisson_3d_gpu(
     pts_grid: jnp.ndarray,
     normals: jnp.ndarray,
@@ -283,7 +284,7 @@ def _solve_screened_poisson_3d_gpu(
     return chi, W_smooth, isovalue
 
 
-@jax.jit(static_argnames=("G",))
+@pallax_jit(static_argnames=("G",))
 def _splat_rgb_grid_gpu(
     pts_grid: jnp.ndarray,
     rgb_u8: jnp.ndarray,
@@ -445,19 +446,19 @@ def _poisson_active_cells_impl(
     return val, packed
 
 
-_poisson_active_cells_gpu = jax.jit(
+_poisson_active_cells_gpu = pallax_jit(
     _poisson_active_cells_impl,
     static_argnames=("G", "use_trim"),
 )
 
-_poisson_active_cells_donate_gpu = jax.jit(
+_poisson_active_cells_donate_gpu = pallax_jit(
     _poisson_active_cells_impl,
     static_argnames=("G", "use_trim"),
     donate_argnames=("chi",),
 )
 
 
-@jax.jit(static_argnames=("G", "use_trim"), donate_argnames=("chi",))
+@pallax_jit(static_argnames=("G", "use_trim"), donate_argnames=("chi",))
 def _poisson_active_grid_donate_gpu(
     chi: jnp.ndarray,
     density: jnp.ndarray,
@@ -478,7 +479,7 @@ def _poisson_active_grid_donate_gpu(
     return val, active, n_act, total_tris
 
 
-@jax.jit(static_argnames=("B_act",))
+@pallax_jit(static_argnames=("B_act",))
 def _compact_active_cells_flat_gpu(
     active_grid: jnp.ndarray,
     B_act: int,
@@ -493,7 +494,7 @@ def _compact_active_cells_flat_gpu(
     )
 
 
-@jax.jit
+@pallax_jit
 def _gather_cell_vals_gpu(
     val_grid: jnp.ndarray,
     cx: jnp.ndarray,
@@ -507,7 +508,7 @@ def _gather_cell_vals_gpu(
     )
 
 
-@jax.jit(static_argnames=("G",))
+@pallax_jit(static_argnames=("G",))
 def _count_tris_for_flat_cells_gpu(
     val_grid: jnp.ndarray,
     act_flat: jnp.ndarray,
@@ -625,10 +626,10 @@ def _marching_tets_chunk_core(
     return tris_all, valid_all, n_valid
 
 
-_marching_tets_chunk_gpu = jax.jit(_marching_tets_chunk_core)
+_marching_tets_chunk_gpu = pallax_jit(_marching_tets_chunk_core)
 
 
-@jax.jit(static_argnames=("B_m", "chunk_cap", "G"))
+@pallax_jit(static_argnames=("B_m", "chunk_cap", "G"))
 def _marching_tets_all_gpu(
     val_grid: jnp.ndarray,
     act_flat: jnp.ndarray,
@@ -674,7 +675,7 @@ def _marching_tets_all_gpu(
     return jax.lax.fori_loop(0, n_chunks, _chunk_body, (init_flat, jnp.int32(0)))
 
 
-@jax.jit(static_argnames=("G", "sample_rgb"), donate_argnames=("flat_v_pad",))
+@pallax_jit(static_argnames=("G", "sample_rgb"), donate_argnames=("flat_v_pad",))
 def _dedup_mesh_vertices_gpu(
     flat_v_pad: jnp.ndarray,
     n_real: jnp.ndarray,
@@ -795,7 +796,7 @@ def _marching_tets_gpu(
     )
 
 
-@jax.jit(static_argnames=("G",))
+@pallax_jit(static_argnames=("G",))
 def _sample_rgb_at_vertices_gpu(
     rgb_grid: jnp.ndarray,
     cov_grid: jnp.ndarray,
@@ -808,7 +809,7 @@ def _sample_rgb_at_vertices_gpu(
     return rgb_grid[vx, vy, vz], cov_grid[vx, vy, vz]
 
 
-@jax.jit
+@pallax_jit
 def _nearest_rgb_small_query_gpu(
     pts: jnp.ndarray,        # (N, 3) float32
     rgb: jnp.ndarray,        # (N, 3) uint8
@@ -1264,7 +1265,7 @@ def poisson_surface_reconstruction(
 _DELAUNAY_FACE_LOCAL = np.array([[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]], dtype=np.int32)
 
 
-@jax.jit
+@pallax_jit
 def _delaunay_visibility_gpu(
     pts_c: jnp.ndarray,          # (N_p, 3) centered points (fp64 when x64 else fp32)
     simplices_pad: jnp.ndarray,  # (T_p, 4) int32
@@ -1375,7 +1376,7 @@ def _delaunay_visibility_gpu(
     return tri_v_oriented.reshape(-1, 3), is_bnd.reshape(-1), n_bnd
 
 
-@jax.jit(static_argnames=("B_out",))
+@pallax_jit(static_argnames=("B_out",))
 def _compact_faces_i32_gpu(
     faces_all: jnp.ndarray,
     mask_all: jnp.ndarray,

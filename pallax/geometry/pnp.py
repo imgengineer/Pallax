@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
 from typing import Tuple
 
 import jax
@@ -11,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from pallax.config import PnPConfig
+from pallax.kernels.compilation import pallax_jit
 from pallax.geometry.camera import (
     FAMILY_SLOT,
     Camera,
@@ -69,7 +69,7 @@ def _kabsch_3pts(X_world: jnp.ndarray, P_cam: jnp.ndarray) -> Tuple[jnp.ndarray,
     return R, t
 
 
-@jax.jit
+@pallax_jit
 def p3p_lambda_twist(
     bearings: jnp.ndarray,
     pts3d: jnp.ndarray,
@@ -221,7 +221,7 @@ def p3p_lambda_twist(
     return Rs, ts, valids
 
 
-@partial(jax.jit, static_argnames=("is_brown_conrady",))
+@pallax_jit(static_argnames=("is_brown_conrady",))
 def _prepare_pnp_bearings_gpu(
     p2: jnp.ndarray, cam_u: jnp.ndarray, is_brown_conrady: bool = False
 ) -> jnp.ndarray:
@@ -235,7 +235,7 @@ def _prepare_pnp_bearings_gpu(
     return safe_normalize(bearings, axis=-1, eps=1e-12)
 
 
-@partial(jax.jit, static_argnames=("is_brown_conrady",))
+@pallax_jit(static_argnames=("is_brown_conrady",))
 def _ransac_p3p_gpu(
     pts2d_px: jnp.ndarray,
     bearings: jnp.ndarray,
@@ -289,7 +289,7 @@ def _ransac_p3p_gpu(
     return best_R, best_t, inliers, best_cost, jnp.sum(inliers, dtype=jnp.int32)
 
 
-@partial(jax.jit, static_argnames=("is_brown_conrady",))
+@pallax_jit(static_argnames=("is_brown_conrady",))
 def refine_pnp_lm(
     R_init: jnp.ndarray,
     t_init: jnp.ndarray,
@@ -404,7 +404,7 @@ def refine_pnp_lm(
     return final_state.R, final_state.t
 
 
-@partial(jax.jit, static_argnames=("is_brown_conrady",))
+@pallax_jit(static_argnames=("is_brown_conrady",))
 def _refine_pnp_two_pass_gpu(
     R_init: jnp.ndarray,
     t_init: jnp.ndarray,
@@ -441,7 +441,7 @@ def _refine_pnp_two_pass_gpu(
     return R2, t2, in2, err2, jnp.sum(in2, dtype=jnp.int32)
 
 
-@partial(jax.jit, static_argnames=("round_iters", "is_brown_conrady"))
+@pallax_jit(static_argnames=("round_iters", "is_brown_conrady"))
 def _pnp_adaptive_and_refine_gpu(
     p2: jnp.ndarray,
     p3: jnp.ndarray,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from functools import partial
 from typing import Tuple
 
 import jax
@@ -10,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from pallax.kernels.buckets import bucket_size, coarse_bucket_size, pad_array
+from pallax.kernels.compilation import pallax_jit
 from pallax.geometry.camera import (
     FAMILY_SLOT,
     project_cam_points,
@@ -56,7 +56,7 @@ def _inv_sym_3x3(H: jnp.ndarray) -> jnp.ndarray:
     return jnp.where(det_ok[..., None, None], adj * scale_out[..., None, None], zero)
 
 
-@jax.jit
+@pallax_jit
 def triangulate_two_view_dlt(
     R1: jnp.ndarray,
     t1: jnp.ndarray,
@@ -105,7 +105,7 @@ def triangulate_two_view_dlt(
     return jnp.where(det_ok[:, None], mid, jnp.full_like(mid, jnp.nan))
 
 
-@jax.jit
+@pallax_jit
 def triangulate_multiview_dlt(
     Rs: jnp.ndarray,
     ts: jnp.ndarray,
@@ -255,7 +255,7 @@ def _filter_triangulated_two_view(
     return pts3d, valid, 0.5 * (err1 + err2), tri_deg
 
 
-@jax.jit
+@pallax_jit
 def refine_two_view_points(
     X_init: jnp.ndarray,
     R1: jnp.ndarray,
@@ -269,7 +269,7 @@ def refine_two_view_points(
     return _refine_two_view_gn(X_init, R1, t1, R2, t2, uv1, uv2)
 
 
-@jax.jit
+@pallax_jit
 def triangulate_and_filter_two_view(
     R1: jnp.ndarray,
     t1: jnp.ndarray,
@@ -302,7 +302,7 @@ def triangulate_and_filter_two_view(
     )
 
 
-@partial(jax.jit, static_argnames=("is_brown_conrady",))
+@pallax_jit(static_argnames=("is_brown_conrady",))
 def _triangulate_and_filter_from_px_gpu(
     R1: jnp.ndarray,
     t1: jnp.ndarray,
@@ -384,7 +384,7 @@ def triangulate_and_filter_two_view_bucketed(
     )
 
 
-@partial(jax.jit, static_argnames=("is_brown_conrady",))
+@pallax_jit(static_argnames=("is_brown_conrady",))
 def _triangulate_and_filter_multi_pair_gpu(
     Rs: jnp.ndarray,
     ts: jnp.ndarray,

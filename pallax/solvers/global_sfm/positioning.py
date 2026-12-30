@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from pallax.kernels.buckets import bucket_size, camera_bucket_size, dummy_spread, pad_array
+from pallax.kernels.compilation import pallax_jit
 from pallax.kernels.runtime import is_gpu_backend
 from pallax.config import GlobalSfMConfig as GlobalSfMConfig
 from pallax.data.exif import wgs84_to_enu
@@ -240,7 +241,7 @@ def _pos_edge_dir_res(Ci, Cj, d_e):
     return diff / norm - d_e
 
 
-@jax.jit
+@pallax_jit
 def _solve_global_positions_jit(
     ei: jnp.ndarray,
     ej: jnp.ndarray,
@@ -1265,12 +1266,12 @@ def _solve_global_positioning_joint_impl(
     return fin_state.C, fin_state.X
 
 
-_solve_global_positioning_joint_jit = jax.jit(
+_solve_global_positioning_joint_jit = pallax_jit(
     _solve_global_positioning_joint_impl,
     static_argnames=_JOINT_POS_STATIC_ARGNAMES,
 )
 
-_solve_global_positioning_joint_donate_jit = jax.jit(
+_solve_global_positioning_joint_donate_jit = pallax_jit(
     _solve_global_positioning_joint_impl,
     static_argnames=_JOINT_POS_STATIC_ARGNAMES,
     donate_argnames=("C_warm", "X_warm"),

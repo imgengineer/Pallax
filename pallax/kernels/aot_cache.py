@@ -56,7 +56,8 @@ def export_function_aot(
     disabled_checks:
         Optional ``jax.export.DisabledSafetyCheck`` entries (e.g. for custom GPU calls).
     """
-    jitted = fn if hasattr(fn, "lower") else jax.jit(fn)
+    base_fn = fn._get_jitted() if hasattr(fn, "_get_jitted") else fn
+    jitted = base_fn if hasattr(base_fn, "lower") else jax.jit(base_fn)
     specs = tuple(_to_aval_spec(a) for a in example_args)
     target_plats = tuple(platforms) if platforms is not None else _default_platforms()
 

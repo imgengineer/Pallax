@@ -755,6 +755,7 @@ def _stage_dense_and_mesh(
     timings: Dict[str, float],
     *,
     mesher: str = "poisson",
+    cached_rgbs: Optional[Dict[int, np.ndarray]] = None,
     verbose: bool = True,
 ) -> Tuple[
     Dict[int, UndistortedView],
@@ -772,6 +773,7 @@ def _stage_dense_and_mesh(
         max_image_size=cfg.mvs.max_image_size,
         output_dir=dense_dir,
         loader_config=cfg.dataloader,
+        cached_rgbs=cached_rgbs,
     )
     timings["undistortion"] = time.perf_counter() - t0
 
@@ -783,7 +785,12 @@ def _stage_dense_and_mesh(
         )
     else:
         dense_estimates = run_patchmatch_mvs(
-            undist_views, src_views_map, depth_ranges, config=cfg.mvs, verbose=verbose
+            undist_views,
+            src_views_map,
+            depth_ranges,
+            config=cfg.mvs,
+            verbose=verbose,
+            return_device_arrays=(cfg.mvs.cache_size_gb == 0.0),
         )
     timings["patchmatch_mvs"] = time.perf_counter() - t0
 
@@ -793,65 +800,86 @@ def _stage_dense_and_mesh(
     )
     timings["stereo_fusion"] = time.perf_counter() - t0
 
-    write_dense_maps(dense_dir, undist_views, dense_estimates)
+    # Batch-materialize any device-resident MVS maps on the main thread once, then overlap
+    # dense .npy/PNG and fused.ply disk writes with GPU Poisson/Delaunay surface meshing.
+    from concurrent.futures import ThreadPoolExecutor
+    from pallax.dense.mvs.io import materialize_dense_estimates
+
+    materialize_dense_estimates(dense_estimates)
+
+    def _write_dense_artifacts() -> None:
+        write_dense_maps(dense_dir, undist_views, dense_estimates)
+        if fused_cloud.xyz.shape[0] > 0:
+            write_ply(
+                dense_dir / "fused.ply",
+                fused_cloud.xyz,
+                rgb=fused_cloud.rgb,
+                normals=fused_cloud.normals,
+            )
 
     poisson_mesh: Optional[TriangleMesh] = None
     delaunay_mesh: Optional[TriangleMesh] = None
-    if fused_cloud.xyz.shape[0] > 0:
-        write_ply(
-            dense_dir / "fused.ply",
-            fused_cloud.xyz,
-            rgb=fused_cloud.rgb,
-            normals=fused_cloud.normals,
-        )
-        if mesher in ("poisson", "both"):
-            n_valid_poisson = count_meshable_points(fused_cloud.xyz, fused_cloud.normals, method="poisson")
-            if n_valid_poisson >= 10:
-                t0 = time.perf_counter()
-                poisson_mesh = poisson_surface_reconstruction(
-                    fused_cloud.xyz,
-                    fused_cloud.normals,
-                    rgb=fused_cloud.rgb,
-                    grid_resolution=128,
-                    out_ply=dense_dir / "meshed-poisson.ply",
+    with ThreadPoolExecutor(max_workers=1) as io_pool:
+        io_fut = io_pool.submit(_write_dense_artifacts)
+        io_joined = False
+        try:
+            if fused_cloud.xyz.shape[0] > 0 and mesher in ("poisson", "both"):
+                n_valid_poisson = count_meshable_points(
+                    fused_cloud.xyz, fused_cloud.normals, method="poisson"
                 )
-                timings["poisson_meshing"] = time.perf_counter() - t0
-                if verbose:
-                    print(
-                        f"[Stage 7: Poisson Mesh] V={poisson_mesh.vertices.shape[0]:,}, "
-                        f"F={poisson_mesh.faces.shape[0]:,} in {timings['poisson_meshing']:.2f}s"
+                if n_valid_poisson >= 10:
+                    t0 = time.perf_counter()
+                    poisson_mesh = poisson_surface_reconstruction(
+                        fused_cloud.xyz,
+                        fused_cloud.normals,
+                        rgb=fused_cloud.rgb,
+                        grid_resolution=128,
+                        out_ply=dense_dir / "meshed-poisson.ply",
                     )
-            elif verbose:
-                print(
-                    f"[Stage 7: Poisson Mesh] Skipped: only {n_valid_poisson} valid oriented points (< 10)"
-                )
-        if mesher in ("delaunay", "both"):
-            n_valid_delaunay = count_meshable_points(fused_cloud.xyz, method="delaunay")
-            cam_centers = rec.camera_centers()
-            finite_cams = (
-                np.all(np.isfinite(cam_centers), axis=-1)
-                if cam_centers.ndim == 2 and cam_centers.shape[0] > 0
-                else np.zeros((0,), dtype=bool)
-            )
-            if n_valid_delaunay >= 10 and int(finite_cams.sum()) >= 1:
-                t0 = time.perf_counter()
-                delaunay_mesh = delaunay_surface_reconstruction(
-                    fused_cloud.xyz,
-                    cam_centers[finite_cams],
-                    rgb=fused_cloud.rgb,
-                    out_ply=dense_dir / "meshed-delaunay.ply",
-                )
-                timings["delaunay_meshing"] = time.perf_counter() - t0
-                if verbose:
+                    timings["poisson_meshing"] = time.perf_counter() - t0
+                    if verbose:
+                        print(
+                            f"[Stage 7: Poisson Mesh] V={poisson_mesh.vertices.shape[0]:,}, "
+                            f"F={poisson_mesh.faces.shape[0]:,} in {timings['poisson_meshing']:.2f}s"
+                        )
+                elif verbose:
                     print(
-                        f"[Stage 7: Delaunay Mesh] V={delaunay_mesh.vertices.shape[0]:,}, "
-                        f"F={delaunay_mesh.faces.shape[0]:,} in {timings['delaunay_meshing']:.2f}s"
+                        f"[Stage 7: Poisson Mesh] Skipped: only {n_valid_poisson} valid oriented points (< 10)"
                     )
-            elif verbose:
-                print(
-                    f"[Stage 7: Delaunay Mesh] Skipped: {n_valid_delaunay} valid points, "
-                    f"{int(finite_cams.sum())} valid camera centers"
+            # Join background disk writes before CPU-heavy Delaunay tetrahedralization to avoid vCPU contention.
+            io_fut.result()
+            io_joined = True
+
+            if fused_cloud.xyz.shape[0] > 0 and mesher in ("delaunay", "both"):
+                n_valid_delaunay = count_meshable_points(fused_cloud.xyz, method="delaunay")
+                cam_centers = rec.camera_centers()
+                finite_cams = (
+                    np.all(np.isfinite(cam_centers), axis=-1)
+                    if cam_centers.ndim == 2 and cam_centers.shape[0] > 0
+                    else np.zeros((0,), dtype=bool)
                 )
+                if n_valid_delaunay >= 10 and int(finite_cams.sum()) >= 1:
+                    t0 = time.perf_counter()
+                    delaunay_mesh = delaunay_surface_reconstruction(
+                        fused_cloud.xyz,
+                        cam_centers[finite_cams],
+                        rgb=fused_cloud.rgb,
+                        out_ply=dense_dir / "meshed-delaunay.ply",
+                    )
+                    timings["delaunay_meshing"] = time.perf_counter() - t0
+                    if verbose:
+                        print(
+                            f"[Stage 7: Delaunay Mesh] V={delaunay_mesh.vertices.shape[0]:,}, "
+                            f"F={delaunay_mesh.faces.shape[0]:,} in {timings['delaunay_meshing']:.2f}s"
+                        )
+                elif verbose:
+                    print(
+                        f"[Stage 7: Delaunay Mesh] Skipped: {n_valid_delaunay} valid points, "
+                        f"{int(finite_cams.sum())} valid camera centers"
+                    )
+        finally:
+            if not io_joined:
+                io_fut.result()
 
     return undist_views, dense_estimates, fused_cloud, poisson_mesh, delaunay_mesh
 
@@ -932,6 +960,7 @@ def run_colmap_pipeline(
             if missing_cams:
                 raise ValueError(f"Existing sparse/0 reconstruction references missing camera IDs: {missing_cams}")
 
+        cached_rgbs: Optional[Dict[int, np.ndarray]] = None
         if existing_model is not None and not (run_extraction or run_matching):
             rec, all_recs = existing_model, [existing_model]
             frontend_report = {
@@ -1006,6 +1035,37 @@ def run_colmap_pipeline(
                     gravity_dirs=gravity_dirs,
                     verbose=verbose,
                 )
+            # Harvest eligible Stage-1 decoded RGBs (bounded <= 2 GiB) before freeing frontend data
+            # so Stage 5 undistortion skips redundant disk JPEG decoding when resolution suffices.
+            cached_rgbs: Optional[Dict[int, np.ndarray]] = None
+            if cfg.run_dense and len(rec.images) >= 2:
+                mvs_decode_max = int(round(cfg.mvs.max_image_size * 1.45)) if cfg.mvs.max_image_size > 0 else 0
+                cand_rgbs: Dict[int, np.ndarray] = {}
+                total_bytes = 0
+                max_cache_bytes = 2 * 1024**3
+                for iid, reg_img in rec.images.items():
+                    meta = data.images.get(iid)
+                    if meta is None or meta.rgb is None:
+                        continue
+                    rgb_arr = meta.rgb
+                    if rgb_arr.ndim != 3 or rgb_arr.shape[2] != 3:
+                        continue
+                    h_c, w_c = int(rgb_arr.shape[0]), int(rgb_arr.shape[1])
+                    cam = rec.cameras.get(reg_img.camera_id)
+                    if mvs_decode_max > 0:
+                        orig_max = max(int(cam.width), int(cam.height)) if cam is not None else max(w_c, h_c)
+                        needed = min(orig_max, mvs_decode_max)
+                        if max(w_c, h_c) + 1 < needed:
+                            continue
+                    elif cam is not None and (w_c != int(cam.width) or h_c != int(cam.height)):
+                        continue
+                    n_b = int(rgb_arr.nbytes)
+                    if total_bytes + n_b > max_cache_bytes:
+                        break
+                    cand_rgbs[iid] = rgb_arr
+                    total_bytes += n_b
+                if cand_rgbs:
+                    cached_rgbs = cand_rgbs
             # Release decoded images, descriptors and pair data before allocating dense maps.
             del data, geometries
 
@@ -1027,8 +1087,17 @@ def run_colmap_pipeline(
                     fusion=replace(cfg.fusion, mask_path=cfg.fusion.mask_path or str(mask_dir)),
                 )
             undist_views, dense_estimates, fused_cloud, poisson_mesh, delaunay_mesh = _stage_dense_and_mesh(
-                img_dir, ws_dir, rec, cfg, n_dev, timings, mesher=mesher_norm, verbose=verbose
+                img_dir,
+                ws_dir,
+                rec,
+                cfg,
+                n_dev,
+                timings,
+                mesher=mesher_norm,
+                cached_rgbs=cached_rgbs,
+                verbose=verbose,
             )
+            cached_rgbs = None
 
         timings["total"] = time.perf_counter() - t_total_start
 

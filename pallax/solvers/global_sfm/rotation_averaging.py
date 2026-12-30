@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from pallax.kernels.buckets import bucket_size, camera_bucket_size, dummy_spread
+from pallax.kernels.compilation import pallax_jit
 from pallax.config import GlobalSfMConfig as GlobalSfMConfig
 from pallax.geometry.se3 import rodrigues_to_rotmat, rotmat_to_rodrigues, skew
 from pallax.geometry.triangulation import _inv_sym_3x3
@@ -393,7 +394,7 @@ def _analytical_so3_grav_jac(Rs_c: jnp.ndarray, g_cam: jnp.ndarray) -> jnp.ndarr
     return jnp.matmul(jnp.swapaxes(Rs_c, -1, -2), skew(g_cam))
 
 
-@jax.jit(static_argnames=("use_pcg",), donate_argnames=("Rs_init",))
+@pallax_jit(static_argnames=("use_pcg",), donate_argnames=("Rs_init",))
 def _solve_global_rotations_jit(
     Rs_init: jnp.ndarray,
     ei: jnp.ndarray,

@@ -2,6 +2,21 @@
 
 All notable changes to **Pallax** are documented in this file.
 
+## [Unreleased]
+
+### Performance & GPU Kernels (Tesla T4 / `sm_75+`)
+
+- **Fused Mosaic GPU `Lane` + Inline PTX PatchMatch MVS Kernel** (`pallax.kernels.mosaic.mosaic_mvs_eval_cost_pair`):
+  - Replaces multi-stage XLA `fori_loop`/`scan` PatchMatch cost evaluation with a single `LoweringSemantics.Lane` + `inline_mgpu` kernel fusing all `S` source views, SMEM-staged FP16 bilateral weights, texture-cached `ld.global.nc` bilinear sampling, 1-step Newton-Raphson FP32 reciprocals (`ptx_rcp_nr1`), optional Stage-2 geometric consistency, and register-only Top-K reduction.
+  - Sequential-hypothesis scheduling keeps register pressure compact for high SM occupancy while reusing SMEM weights across both hypotheses; cuts Tesla T4 PatchMatch MVS by **6.0×** (`4.86 s → 0.81 s`) and MVS cold compile by **52%** (`39.34 s → 18.91 s`).
+- **Compilation Controls & Pinned-Host Runtime** (`pallax.kernels.compilation`, `pallax.kernels.runtime`):
+  - Added `pallax_jit` (GPU `NO_AUTOTUNING` on non-cuBLAS hot paths + `paused_gc` cold tracing + automatic nested `jit`/`vmap`/`grad` option stripping), `compile_mosaic_kernels_parallel`, and `pinned_host_sharding` / `put_pinned_host`.
+  - Fixed JAX 0.12+ reverse-mode AD fallback in `_is_ad_tracing` to detect both `JVPTracer` and `LinearizeTracer` across all Mosaic GPU kernels.
+- **Zero-Copy Chaining & Pipeline I/O Optimizations**:
+  - Reuses Stage-1 decoded RGB images in Stage-5 `undistort_reconstruction(..., cached_rgbs=...)` (cutting undistortion `0.307 s → 0.072 s`, **4.3× faster**).
+  - Chains GPU-resident MVS estimates directly into `fuse_dense_views`, uses a 256-entry Jet LUT for depth previews, overlaps `write_dense_maps` + `fused.ply` export with GPU Poisson meshing, vectorizes COLMAP text/binary `points3D`/`images` writers, and stages atomic SQLite rebuilds with `synchronous=OFF; journal_mode=MEMORY`.
+  - Verified on Tesla T4 Sceaux Castle (11 images): Cold Inc `155.31 s → 127.21 s` (`-18.1%`), Warm-Disk Inc `36.49 s → 27.46 s` (`-24.7%`), Steady Inc `8.09 s → 3.77 s` (**2.15× faster**), Steady Global+Both `8.32 s → 3.34 s` (**2.49× faster**).
+
 ## [0.1.0] - 2026-12-30
 
 Initial public release of **Pallax** (`pallax`), an end-to-end 3D reconstruction engine built natively in JAX, Flax NNX, and Pallas Mosaic GPU.
