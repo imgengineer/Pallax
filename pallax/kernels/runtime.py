@@ -144,10 +144,28 @@ def _project_observations_cpu_standard(
 
     Avoids PCIe transfer & GPU padding overhead for small observation batches (M <= 1024).
     """
-    R_m = Rs[obs_img]
-    X_m = pts3d[obs_pt]
-    pts_cam = np.einsum("mij,mj->mi", R_m, X_m)
-    pts_cam += ts[obs_img]
+    M = int(obs_img.shape[0])
+    N_img = int(Rs.shape[0])
+    if (
+        M >= 512
+        and 0 < N_img <= 128
+        and int(obs_img[0]) >= 0
+        and int(obs_img[-1]) < N_img
+        and bool(np.all(obs_img[:-1] <= obs_img[1:]))
+    ):
+        pts_cam = np.empty((M, 3), dtype=np.float64)
+        splits = np.searchsorted(obs_img, np.arange(N_img + 1, dtype=obs_img.dtype))
+        for i in range(N_img):
+            s0 = int(splits[i])
+            s1 = int(splits[i + 1])
+            if s1 > s0:
+                np.matmul(pts3d[obs_pt[s0:s1]], Rs[i].T, out=pts_cam[s0:s1])
+                pts_cam[s0:s1] += ts[i]
+    else:
+        R_m = Rs[obs_img]
+        X_m = pts3d[obs_pt]
+        pts_cam = np.einsum("mij,mj->mi", R_m, X_m)
+        pts_cam += ts[obs_img]
     zs = pts_cam[:, 2]
     safe_z = np.where(np.abs(zs) > 1e-9, zs, 1e-9)
     x = np.clip(pts_cam[:, 0] / safe_z, -1e6, 1e6)

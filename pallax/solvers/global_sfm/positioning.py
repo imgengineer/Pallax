@@ -22,6 +22,7 @@ from pallax.solvers.bundle_adjustment.common import (
     _invert_spd_blocks_with_fallback,
     _run_chunked_point_loop,
     _run_pcg_linear_solve,
+    _unpack_sym_3x3,
 )
 from pallax.types import x64_context
 from .rotation_averaging import _rot_align_vectors
@@ -565,6 +566,21 @@ def _solve_global_positioning_joint_impl(
     eye3_s = jnp.eye(3, dtype=sdtype)
     eye3_64 = jnp.eye(3, dtype=jnp.float64)
     idx_n = jnp.arange(N_b, dtype=jnp.int32)
+    # Adaptive striped camera scatter eliminates FP64/FP32 atomic contention when
+    # M_b observations all collide on small N_b (e.g. N_b <= 128 on A100/T4).
+    n_cam_stripes = (128 if N_b <= 32 else (32 if N_b <= 128 else 1)) if M_b >= 1024 else 1
+    cam_stripe_idx = jnp.arange(M_b, dtype=jnp.int32) & (n_cam_stripes - 1)
+
+    def _scatter_cam_add(vals: jnp.ndarray, dtype) -> jnp.ndarray:
+        if n_cam_stripes > 1:
+            return (
+                jnp.zeros((n_cam_stripes, N_b, vals.shape[-1]), dtype=dtype)
+                .at[cam_stripe_idx, obs_img]
+                .add(vals)
+                .sum(axis=0)
+            )
+        return jnp.zeros((N_b, vals.shape[-1]), dtype=dtype).at[obs_img].add(vals)
+
     d_obs_s = d_obs.astype(sdtype)
     p_valid_mask = jnp.all(jnp.isfinite(prior_pos), axis=-1) & jnp.all(jnp.isfinite(prior_w), axis=-1)
     prior_pos_safe = jnp.where(p_valid_mask[:, None], prior_pos, 0.0)
@@ -660,12 +676,12 @@ def _solve_global_positioning_joint_impl(
             inv_a = jnp.where(a_pt > 1e-12, 1.0 / jnp.maximum(a_pt, 1e-12), 0.0)
             b_pt = jnp.zeros((P_b, 3), dtype=sdtype).at[obs_pt].add(w_sd_o)
             r_bar = b_pt * inv_a[:, None]
-            d_cam = jnp.zeros((N_b,), dtype=sdtype).at[obs_img].add(w_o_s)
-            rhs_obs = (
-                jnp.zeros((N_b, 3), dtype=sdtype)
-                .at[obs_img]
-                .add(w_o_s[:, None] * r_bar[obs_pt] - w_sd_o)
-            ).astype(jnp.float64)
+            cam_bata = _scatter_cam_add(
+                jnp.concatenate([w_o_s[:, None], w_o_s[:, None] * r_bar[obs_pt] - w_sd_o], axis=-1),
+                sdtype,
+            )
+            d_cam = cam_bata[:, 0]
+            rhs_obs = cam_bata[:, 1:].astype(jnp.float64)
 
             if use_sparse_schur:
                 # Exact O(nnz) within-track sparse Schur accumulation for Stage A BATA
@@ -861,7 +877,7 @@ def _solve_global_positioning_joint_impl(
         c_prior = 0.5 * jnp.sum(pw2_ang * dp * dp)
         return c_obs + c_edge + c_prior, (ell_o, v_hat_o, r2_o, ell_e, v_hat_e, r2_e)
 
-    def _build_camera_edge_and_prior(C_c, ell_e, v_hat_e, r2_e, g_o):
+    def _build_camera_system(C_c, ell_e, v_hat_e, r2_e, A_o, A_o_sym, g_o):
         w_e = w_edge / (1.0 + r2_e / ang_s2)
         inv_l_e = jnp.where(edge_mask > 0.5, 1.0 / jnp.maximum(ell_e, 1e-4), 0.0)
         vh_e_a = v_hat_e.astype(acc_dtype)
@@ -870,20 +886,17 @@ def _solve_global_positioning_joint_impl(
         vd_e = jnp.sum(v_hat_e * d_edge, axis=-1, keepdims=True)
         g_e = (-(w_e * inv_l_e)[:, None] * (d_edge - vd_e * v_hat_e)).astype(acc_dtype)
 
-        g_C = jnp.zeros((N_b, 3), dtype=acc_dtype).at[obs_img].add(-g_o)
-        g_C = g_C.at[ej].add(g_e).at[ei].add(-g_e)
+        # Fuse symmetric A_o (6) + -g_o (3) = 9 channels into ONE adaptive striped scatter
+        cam_obs = _scatter_cam_add(jnp.concatenate([A_o_sym, -g_o], axis=-1), acc_dtype)
+        U_diag_blk = _unpack_sym_3x3(cam_obs[:, :6])
+        g_C = cam_obs[:, 6:].at[ej].add(g_e).at[ei].add(-g_e)
         g_C = g_C + (pw2_ang * jnp.where(p_valid_mask[:, None], C_c - prior_pos_safe, 0.0)).astype(acc_dtype)
-        return A_e, g_C
 
-    def _build_u_system(A_o, A_e):
         if use_pcg:
-            U_diag_blk = jnp.zeros((N_b, 3, 3), dtype=sdtype).at[obs_img].add(A_o)
             U_diag_blk = U_diag_blk.at[ei].add(A_e).at[ej].add(A_e)
             U_diag_blk = U_diag_blk + pw2_ang.astype(sdtype)[:, :, None] * eye3_s[None, :, :]
             U_diag = jnp.diagonal(U_diag_blk, axis1=-2, axis2=-1)
-            return U_diag_blk, U_diag, None, None
-        # Scatter M observation blocks into compact L2-resident (N_b, 3, 3) diagonal buffer
-        U_diag_blk = jnp.zeros((N_b, 3, 3), dtype=jnp.float64).at[obs_img].add(A_o)
+            return A_e, g_C, U_diag_blk, U_diag, None, None
         U_diag_blk = U_diag_blk.at[ei].add(A_e).at[ej].add(A_e)
         U_diag_blk = U_diag_blk + pw2_ang[:, :, None] * eye3_64[None, :, :]
         U_off = jnp.zeros((N_b, N_b, 3, 3), dtype=jnp.float64).at[ei, ej].add(-A_e)
@@ -903,7 +916,7 @@ def _solve_global_positioning_joint_impl(
         else:
             W_T = None
             W_T_mat = None
-        return U_mat, U_diag, W_T, W_T_mat
+        return A_e, g_C, U_mat, U_diag, W_T, W_T_mat
 
     def _solve_linear_step(lam_val, A_o, A_e, V_blocks, V_diag, g_X, g_C, U_obj, U_diag, W_T, W_T_mat):
         _, V_inv = _invert_damped_v_blocks(V_blocks, V_diag, lam_val, eps_a)
@@ -1089,17 +1102,31 @@ def _solve_global_positioning_joint_impl(
             )
             v_a = v.astype(acc_dtype)
             v_invh_a = (v * inv_h[:, None]).astype(acc_dtype)
-            proj = eye3_acc[None, :, :] - v_invh_a[:, :, None] * v_a[:, None, :]
-            A_o = proj * (w_o * scales**2).astype(acc_dtype)[:, None, None]
+            s2w = (w_o * scales**2).astype(acc_dtype)
+            A_o_sym = jnp.stack(
+                [
+                    (1.0 - v_invh_a[:, 0] * v_a[:, 0]) * s2w,
+                    (-v_invh_a[:, 0] * v_a[:, 1]) * s2w,
+                    (-v_invh_a[:, 0] * v_a[:, 2]) * s2w,
+                    (1.0 - v_invh_a[:, 1] * v_a[:, 1]) * s2w,
+                    (-v_invh_a[:, 1] * v_a[:, 2]) * s2w,
+                    (1.0 - v_invh_a[:, 2] * v_a[:, 2]) * s2w,
+                ],
+                axis=-1,
+            )
+            A_o = _unpack_sym_3x3(A_o_sym)
+            r_o_a = (v_hat_o - d_obs).astype(acc_dtype)
             g_o = (
-                jnp.einsum("mij,mj->mi", proj, (v_hat_o - d_obs).astype(acc_dtype))
+                (r_o_a - v_invh_a * jnp.sum(v_a * r_o_a, axis=-1, keepdims=True))
                 * (w_o * scales).astype(acc_dtype)[:, None]
             )
-            V_blocks = jnp.zeros((P_b, 3, 3), dtype=acc_dtype).at[obs_pt].add(A_o)
+            V_sym = jnp.zeros((P_b, 6), dtype=acc_dtype).at[obs_pt].add(A_o_sym)
+            V_blocks = _unpack_sym_3x3(V_sym)
             g_X = jnp.zeros((P_b, 3), dtype=acc_dtype).at[obs_pt].add(g_o)
-            V_diag = jnp.diagonal(V_blocks, axis1=-2, axis2=-1)
-            A_e, g_C = _build_camera_edge_and_prior(C_c, ell_e, v_hat_e, r2_e, g_o)
-            U_obj, U_diag, W_T, W_T_mat = _build_u_system(A_o, A_e)
+            V_diag = jnp.stack([V_sym[:, 0], V_sym[:, 3], V_sym[:, 5]], axis=-1)
+            A_e, g_C, U_obj, U_diag, W_T, W_T_mat = _build_camera_system(
+                C_c, ell_e, v_hat_e, r2_e, A_o, A_o_sym, g_o
+            )
             dC_vec, dX = _solve_linear_step(
                 lam, A_o, A_e, V_blocks, V_diag, g_X, g_C, U_obj, U_diag, W_T, W_T_mat
             )
@@ -1141,16 +1168,29 @@ def _solve_global_positioning_joint_impl(
         w_o = w_obs / (1.0 + r2_o / ang_s2)
         inv_l_o = jnp.where(obs_mask > 0.5, 1.0 / jnp.maximum(ell_o, 1e-4), 0.0)
         vh_o_a = v_hat_o.astype(acc_dtype)
-        proj_o = eye3_acc[None, :, :] - vh_o_a[:, :, None] * vh_o_a[:, None, :]
-        A_o = proj_o * (w_o * inv_l_o * inv_l_o).astype(acc_dtype)[:, None, None]
+        w_il2 = (w_o * inv_l_o * inv_l_o).astype(acc_dtype)
+        A_o_sym = jnp.stack(
+            [
+                (1.0 - vh_o_a[:, 0] * vh_o_a[:, 0]) * w_il2,
+                (-vh_o_a[:, 0] * vh_o_a[:, 1]) * w_il2,
+                (-vh_o_a[:, 0] * vh_o_a[:, 2]) * w_il2,
+                (1.0 - vh_o_a[:, 1] * vh_o_a[:, 1]) * w_il2,
+                (-vh_o_a[:, 1] * vh_o_a[:, 2]) * w_il2,
+                (1.0 - vh_o_a[:, 2] * vh_o_a[:, 2]) * w_il2,
+            ],
+            axis=-1,
+        )
+        A_o = _unpack_sym_3x3(A_o_sym)
         vd_o = jnp.sum(v_hat_o * d_obs, axis=-1, keepdims=True)
         g_o = (-(w_o * inv_l_o)[:, None] * (d_obs - vd_o * v_hat_o)).astype(acc_dtype)
 
-        V_blocks = jnp.zeros((P_b, 3, 3), dtype=acc_dtype).at[obs_pt].add(A_o)
+        V_sym = jnp.zeros((P_b, 6), dtype=acc_dtype).at[obs_pt].add(A_o_sym)
+        V_blocks = _unpack_sym_3x3(V_sym)
         g_X = jnp.zeros((P_b, 3), dtype=acc_dtype).at[obs_pt].add(g_o)
-        V_diag = jnp.diagonal(V_blocks, axis1=-2, axis2=-1)
-        A_e, g_C = _build_camera_edge_and_prior(C_c, ell_e, v_hat_e, r2_e, g_o)
-        U_obj, U_diag, W_T, W_T_mat = _build_u_system(A_o, A_e)
+        V_diag = jnp.stack([V_sym[:, 0], V_sym[:, 3], V_sym[:, 5]], axis=-1)
+        A_e, g_C, U_obj, U_diag, W_T, W_T_mat = _build_camera_system(
+            C_c, ell_e, v_hat_e, r2_e, A_o, A_o_sym, g_o
+        )
 
         def _inner_cond(ist: _JointPosInnerCarry):
             return (ist.trial < 6) & (~ist.accepted) & ((ist.trial == 0) | (ist.lam < 1e6))

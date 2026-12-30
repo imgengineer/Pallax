@@ -1536,12 +1536,14 @@ def match_image_pairs_gpu(
 
     def _build_bank(id_list: List[int], B: int, D: int) -> Tuple[jnp.ndarray, jnp.ndarray]:
         K_img = len(id_list)
-        d_raw = np.zeros((K_img, B, D), dtype=np.float32)
+        d_raw = np.empty((K_img, B, D), dtype=np.float32)
         v_raw = np.zeros((K_img, B), dtype=bool)
         for slot, iid in enumerate(id_list):
             d_i = features[iid].descriptors
             n = d_i.shape[0]
             d_raw[slot, :n] = d_i
+            if n < B:
+                d_raw[slot, n:] = 0.0
             v_raw[slot, :n] = True
         d_j, v_j = jax.device_put((d_raw, v_raw))
         return _normalize_desc_bank_gpu(d_j, v_j, use_tc)

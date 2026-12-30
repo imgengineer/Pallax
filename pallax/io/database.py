@@ -521,7 +521,7 @@ class ColmapDatabase:
             raise ValueError(
                 f"Expected 2D keypoints with 2, 4, or 6 columns, got shape {arr.shape}"
             )
-        if arr.shape[0] > 0 and not bool(np.all(np.isfinite(arr))):
+        if arr.shape[0] > 0 and not (np.isfinite(float(arr.min())) and np.isfinite(float(arr.max()))):
             raise ValueError("Keypoints contain non-finite values")
         kp6 = keypoints_4_to_6_affine(arr) if arr.shape[1] == 4 else arr.astype("<f4")
         rows, cols = kp6.shape
@@ -544,27 +544,29 @@ class ColmapDatabase:
         else:
             if arr.ndim != 2 or arr.shape[1] <= 0:
                 raise ValueError(f"Expected 2D descriptors with positive width, got shape {arr.shape}")
-            if np.issubdtype(arr.dtype, np.floating) and not bool(np.all(np.isfinite(arr))):
-                raise ValueError("Descriptors contain non-finite values")
             if arr.dtype == np.uint8:
                 rows, cols = arr.shape
                 blob = np.ascontiguousarray(arr, dtype=np.uint8).tobytes()
                 desc_type = DESCRIPTOR_TYPE_SIFT if cols == 128 else DESCRIPTOR_TYPE_UNDEFINED
-            elif (
-                arr.shape[1] == 128
-                and not np.any(arr < -1e-6)
-                and not np.any(arr > 0.501)
-            ):
-                u8 = encode_descriptors_uint8(arr)
-                rows, cols = u8.shape
-                blob = np.ascontiguousarray(u8, dtype=np.uint8).tobytes()
-                desc_type = DESCRIPTOR_TYPE_SIFT
             else:
-                # COLMAP 4.x float32 storage for neural / signed / non-128-dim descriptors
-                f32 = np.ascontiguousarray(arr, dtype="<f4")
-                rows, cols = f32.shape
-                blob = f32.tobytes()
-                desc_type = DESCRIPTOR_TYPE_UNDEFINED
+                d_min = float(arr.min())
+                d_max = float(arr.max())
+                if np.issubdtype(arr.dtype, np.floating) and not (
+                    np.isfinite(d_min) and np.isfinite(d_max)
+                ):
+                    raise ValueError("Descriptors contain non-finite values")
+                if arr.shape[1] == 128 and d_min >= -1e-6 and d_max <= 0.501:
+                    f32_arr = np.asarray(arr, dtype=np.float32)
+                    u8 = np.clip(np.round(f32_arr * np.float32(512.0)), 0.0, 255.0).astype(np.uint8)
+                    rows, cols = u8.shape
+                    blob = np.ascontiguousarray(u8, dtype=np.uint8).tobytes()
+                    desc_type = DESCRIPTOR_TYPE_SIFT
+                else:
+                    # COLMAP 4.x float32 storage for neural / signed / non-128-dim descriptors
+                    f32 = np.ascontiguousarray(arr, dtype="<f4")
+                    rows, cols = f32.shape
+                    blob = f32.tobytes()
+                    desc_type = DESCRIPTOR_TYPE_UNDEFINED
         self.conn.execute(
             "INSERT OR REPLACE INTO descriptors(image_id, type, rows, cols, data) VALUES (?, ?, ?, ?, ?)",
             (int(image_id), int(desc_type), int(rows), int(cols), blob),

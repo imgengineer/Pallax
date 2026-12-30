@@ -284,12 +284,13 @@ class IncrementalSfMMapper(_TrackOperationsMixin):
                 if nb_kps.size == 0:
                     continue
                 cnt = unreg_vis[nb]
-                was_zero = cnt[nb_kps] == 0
-                np.add.at(cnt, nb_kps, 1)
-                if np.any(was_zero):
-                    newly = np.unique(nb_kps[was_zero])
-                    unreg_num[nb] += int(newly.size)
-                    unreg_grid[nb] += np.bincount(kp_grid[nb][newly], minlength=16)
+                inc = np.bincount(nb_kps, minlength=cnt.shape[0])
+                newly_mask = (cnt == 0) & (inc > 0)
+                cnt += inc
+                n_new = int(np.count_nonzero(newly_mask))
+                if n_new:
+                    unreg_num[nb] += n_new
+                    unreg_grid[nb] += np.bincount(kp_grid[nb][newly_mask], minlength=16)
 
     def _on_obs_removed_batch(
         self, obs_by_img: Dict[int, Union[List[int], np.ndarray]]
@@ -319,17 +320,16 @@ class IncrementalSfMMapper(_TrackOperationsMixin):
                 if nb_kps.size == 0:
                     continue
                 cnt = unreg_vis[nb]
-                nb_kps = nb_kps[cnt[nb_kps] > 0]
-                if nb_kps.size == 0:
+                dec = np.bincount(nb_kps, minlength=cnt.shape[0])
+                had_pos = (cnt > 0) & (dec > 0)
+                if not np.any(had_pos):
                     continue
-                np.add.at(cnt, nb_kps, -1)
-                if np.any(cnt[nb_kps] < 0):
-                    cnt[nb_kps] = np.maximum(cnt[nb_kps], 0)
-                became_zero = nb_kps[cnt[nb_kps] == 0]
-                if became_zero.size > 0:
-                    zero_u = np.unique(became_zero)
-                    unreg_num[nb] -= int(zero_u.size)
-                    unreg_grid[nb] -= np.bincount(kp_grid[nb][zero_u], minlength=16)
+                cnt -= np.minimum(cnt, dec)
+                became_zero = had_pos & (cnt == 0)
+                n_z = int(np.count_nonzero(became_zero))
+                if n_z:
+                    unreg_num[nb] -= n_z
+                    unreg_grid[nb] -= np.bincount(kp_grid[nb][became_zero], minlength=16)
 
     def _rebuild_visibility_index(self) -> None:
         self._unreg_kp_vis_cnt = {
@@ -424,40 +424,76 @@ class IncrementalSfMMapper(_TrackOperationsMixin):
         n_cand = int(pts_xyz.shape[0])
         if n_cand == 0:
             return 0
-        kp_to_pt3d = self.kp_to_pt3d
-        pts3d_tracks = self.pts3d_tracks
-        added_by_img: Dict[int, List[int]] = defaultdict(list)
-        acc_pids: List[int] = []
+        offsets = np.fromiter(
+            (self._kp_offsets[i] for i in img_ids), dtype=np.intp, count=len(img_ids)
+        )
+        g1_all = offsets[i1_pos_arr] + k1_arr
+        g2_all = offsets[i2_pos_arr] + k2_arr
+        all_kp2p = self._all_kp_to_pt3d
+        free_mask = (all_kp2p[g1_all] == -1) & (all_kp2p[g2_all] == -1)
+        if not np.any(free_mask):
+            return 0
+        cand_rows = np.nonzero(free_mask)[0]
+        g1_f = g1_all[cand_rows]
+        g2_f = g2_all[cand_rows]
+        i1_f = i1_pos_arr[cand_rows]
+        i2_f = i2_pos_arr[cand_rows]
+        k1_f = k1_arr[cand_rows]
+        k2_f = k2_arr[cand_rows]
+
+        seen: Set[int] = set()
+        seen_add = seen.add
         acc_rows: List[int] = []
-        next_pid = self._next_pt_id
-        for pos_v, i1_pos, i2_pos, k1, k2 in zip(
-            range(n_cand),
-            i1_pos_arr.tolist(),
-            i2_pos_arr.tolist(),
-            k1_arr.tolist(),
-            k2_arr.tolist(),
+        acc_g1: List[int] = []
+        acc_g2: List[int] = []
+        acc_im1: List[int] = []
+        acc_im2: List[int] = []
+        acc_k1: List[int] = []
+        acc_k2: List[int] = []
+        for r_idx, g1, g2, i1_p, i2_p, k1, k2 in zip(
+            cand_rows.tolist(),
+            g1_f.tolist(),
+            g2_f.tolist(),
+            i1_f.tolist(),
+            i2_f.tolist(),
+            k1_f.tolist(),
+            k2_f.tolist(),
         ):
-            im1 = img_ids[i1_pos]
-            im2 = img_ids[i2_pos]
-            if kp_to_pt3d[im1][k1] == -1 and kp_to_pt3d[im2][k2] == -1:
-                pid = next_pid
-                next_pid += 1
-                kp_to_pt3d[im1][k1] = pid
-                kp_to_pt3d[im2][k2] = pid
-                pts3d_tracks[pid] = {im1: k1, im2: k2}
+            if g1 not in seen and g2 not in seen and g1 != g2:
+                seen_add(g1)
+                seen_add(g2)
+                acc_rows.append(r_idx)
+                acc_g1.append(g1)
+                acc_g2.append(g2)
+                acc_im1.append(img_ids[i1_p])
+                acc_im2.append(img_ids[i2_p])
+                acc_k1.append(k1)
+                acc_k2.append(k2)
+        n_acc = len(acc_rows)
+        if n_acc == 0:
+            return 0
+        next_pid = self._next_pt_id
+        end_pid = next_pid + n_acc
+        self._next_pt_id = end_pid
+        pids_arr = np.arange(next_pid, end_pid, dtype=np.int64)
+        all_kp2p[np.asarray(acc_g1, dtype=np.intp)] = pids_arr
+        all_kp2p[np.asarray(acc_g2, dtype=np.intp)] = pids_arr
+        self.pts3d_tracks.update(
+            (pid, {im1: k1, im2: k2})
+            for pid, im1, im2, k1, k2 in zip(
+                range(next_pid, end_pid), acc_im1, acc_im2, acc_k1, acc_k2
+            )
+        )
+        self._ensure_track_len_cap(end_pid - 1)
+        self._pts3d_track_len[next_pid:end_pid] = 2
+        self.pts3d_xyz.batch_update(pids_arr, pts_xyz[np.asarray(acc_rows, dtype=np.intp)])
+        if self._unreg_kp_vis_cnt:
+            added_by_img: Dict[int, List[int]] = defaultdict(list)
+            for im1, im2, k1, k2 in zip(acc_im1, acc_im2, acc_k1, acc_k2):
                 added_by_img[im1].append(k1)
                 added_by_img[im2].append(k2)
-                acc_pids.append(pid)
-                acc_rows.append(pos_v)
-        if not acc_pids:
-            return 0
-        self._next_pt_id = next_pid
-        pids_arr = np.asarray(acc_pids, dtype=np.int64)
-        self._ensure_track_len_cap(next_pid - 1)
-        self._pts3d_track_len[pids_arr] = 2
-        self.pts3d_xyz.batch_update(pids_arr, pts_xyz[np.asarray(acc_rows, dtype=np.intp)])
-        self._on_obs_added_batch(added_by_img)
-        return len(acc_pids)
+            self._on_obs_added_batch(added_by_img)
+        return n_acc
 
     def _add_observation(
         self, pid: int, iid: int, kidx: int, *, update_vis: bool = True
@@ -676,7 +712,7 @@ class IncrementalSfMMapper(_TrackOperationsMixin):
         order = (
             [first]
             if first != -1
-            else sorted(graph.neighbors, key=lambda i: rank(i, sum(map(len, graph.corrs[i].values()))))
+            else sorted(graph.neighbors, key=lambda i: rank(i, graph.num_correspondences(i)))
         )
         pairs = []
         seen = set()
@@ -1375,8 +1411,9 @@ class IncrementalSfMMapper(_TrackOperationsMixin):
             proj_all, _ = batch_project_observations(Rs_all, ts_all, cu_all, pts_all, obs_i, obs_p)
             errors = np.linalg.norm(proj_all - obs_xy, axis=-1)
             n_vp = len(valid_pids)
+            trk_counts = np.bincount(obs_p, minlength=n_vp)
             mean_errors = np.bincount(obs_p, weights=errors, minlength=n_vp) / np.maximum(
-                np.bincount(obs_p, minlength=n_vp), 1
+                trk_counts, 1
             )
 
             rgbs_final = _extract_track_rgb_colors(
@@ -1391,17 +1428,55 @@ class IncrementalSfMMapper(_TrackOperationsMixin):
             )
 
             pts_all_copy = pts_all.copy()
-            for p_idx, pid in enumerate(valid_pids):
-                track = self.pts3d_tracks[pid]
-                items = sorted(track.items())
-                rec.points3D[pid] = Point3D(
-                    point3D_id=pid,
-                    xyz=pts_all_copy[p_idx],
-                    rgb=rgbs_final[p_idx].copy(),
-                    error=float(mean_errors[p_idx]),
-                    image_ids=np.array([iid for iid, _ in items], dtype=np.int32),
-                    point2D_idxs=np.array([kidx for _, kidx in items], dtype=np.int32),
+            errs_list = mean_errors.tolist()
+            # Fast path: reuse already-packed observations sorted by (obs_p, obs_i) -> zero per-point np.array/sorted
+            tlen_cap = self._pts3d_track_len.shape[0]
+            can_slice_packed = (
+                obs_p.size > 0
+                and int(valid_pids_arr[-1]) < tlen_cap
+                and bool(np.all(trk_counts == self._pts3d_track_len[valid_pids_arr]))
+            )
+            if can_slice_packed:
+                order_pi = np.argsort(
+                    obs_p.astype(np.int64) * np.int64(len(img_ids)) + obs_i.astype(np.int64)
                 )
+                img_ids_arr = np.asarray(img_ids, dtype=np.int32)
+                all_iids = img_ids_arr[obs_i[order_pi]]
+                all_kps = np.array(obs_k[order_pi], dtype=np.int32, copy=True)
+                starts = np.empty(n_vp + 1, dtype=np.intp)
+                starts[0] = 0
+                np.cumsum(trk_counts, out=starts[1:])
+                starts_list = starts.tolist()
+                rec.points3D = {
+                    pid: Point3D(
+                        point3D_id=pid,
+                        xyz=xyz_row,
+                        rgb=rgb_row,
+                        error=err,
+                        image_ids=all_iids[s0:s1],
+                        point2D_idxs=all_kps[s0:s1],
+                    )
+                    for pid, xyz_row, rgb_row, err, s0, s1 in zip(
+                        valid_pids,
+                        pts_all_copy,
+                        rgbs_final,
+                        errs_list,
+                        starts_list,
+                        starts_list[1:],
+                    )
+                }
+            else:
+                for p_idx, pid in enumerate(valid_pids):
+                    track = self.pts3d_tracks[pid]
+                    items = sorted(track.items())
+                    rec.points3D[pid] = Point3D(
+                        point3D_id=pid,
+                        xyz=pts_all_copy[p_idx],
+                        rgb=rgbs_final[p_idx],
+                        error=errs_list[p_idx],
+                        image_ids=np.array([iid for iid, _ in items], dtype=np.int32),
+                        point2D_idxs=np.array([kidx for _, kidx in items], dtype=np.int32),
+                    )
         return rec
 
     # ------------------------------------------------------------------

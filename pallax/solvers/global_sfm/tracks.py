@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import chain
 from typing import Dict, List, Sequence, Set, Tuple
 
 import numpy as np
@@ -43,7 +44,7 @@ def _extend_tracks_conflict_free(
     # Collect all image IDs and per-image max keypoint index to build flat compact node IDs
     all_imgs: Set[int] = set(comp_ids)
     for tr in base_tracks:
-        all_imgs.update(tr.keys())
+        all_imgs.update(tr)
     if not all_imgs:
         return []
 
@@ -112,9 +113,12 @@ def _extend_tracks_conflict_free(
         jj = int(j)
         off_i = offsets[img_to_loc[ii]]
         off_j = offsets[img_to_loc[jj]]
-        for ki, kj in tvg.inlier_matches.tolist():
-            na = off_i + ki
-            nb = off_j + kj
+        m = tvg.inlier_matches
+        ki_list = m[:, 0].tolist()
+        kj_list = m[:, 1].tolist()
+        na_list = (m[:, 0].astype(np.int64, copy=False) + off_i).tolist()
+        nb_list = (m[:, 1].astype(np.int64, copy=False) + off_j).tolist()
+        for na, nb, ki, kj in zip(na_list, nb_list, ki_list, kj_list):
             pa = parent[na]
             pb = parent[nb]
 
@@ -128,12 +132,13 @@ def _extend_tracks_conflict_free(
                     # Singleton na + existing track rb
                     rb = pb
                     prb = parent[rb]
-                    while prb != rb:
-                        gp = parent[prb]
-                        parent[rb] = gp
-                        rb = gp
-                        prb = parent[rb]
-                    parent[nb] = rb
+                    if prb != rb:
+                        while prb != rb:
+                            gp = parent[prb]
+                            parent[rb] = gp
+                            rb = gp
+                            prb = parent[rb]
+                        parent[nb] = rb
                     tr_b = comp_track[rb]
                     if ii not in tr_b:
                         parent[na] = rb
@@ -142,12 +147,13 @@ def _extend_tracks_conflict_free(
                 # Existing track ra + singleton nb
                 ra = pa
                 pra = parent[ra]
-                while pra != ra:
-                    gp = parent[pra]
-                    parent[ra] = gp
-                    ra = gp
-                    pra = parent[ra]
-                parent[na] = ra
+                if pra != ra:
+                    while pra != ra:
+                        gp = parent[pra]
+                        parent[ra] = gp
+                        ra = gp
+                        pra = parent[ra]
+                    parent[na] = ra
                 tr_a = comp_track[ra]
                 if jj not in tr_a:
                     parent[nb] = ra
@@ -156,21 +162,23 @@ def _extend_tracks_conflict_free(
                 # Both already in tracks
                 ra = pa
                 pra = parent[ra]
-                while pra != ra:
-                    gp = parent[pra]
-                    parent[ra] = gp
-                    ra = gp
-                    pra = parent[ra]
-                parent[na] = ra
+                if pra != ra:
+                    while pra != ra:
+                        gp = parent[pra]
+                        parent[ra] = gp
+                        ra = gp
+                        pra = parent[ra]
+                    parent[na] = ra
 
                 rb = pb
                 prb = parent[rb]
-                while prb != rb:
-                    gp = parent[prb]
-                    parent[rb] = gp
-                    rb = gp
-                    prb = parent[rb]
-                parent[nb] = rb
+                if prb != rb:
+                    while prb != rb:
+                        gp = parent[prb]
+                        parent[rb] = gp
+                        rb = gp
+                        prb = parent[rb]
+                    parent[nb] = rb
 
                 if ra == rb:
                     continue
@@ -220,20 +228,45 @@ def _tracks_to_csr(
     t_num = len(tracks)
     if t_num == 0:
         return _empty_track_csr()
-    starts = np.zeros((t_num + 1,), dtype=np.int64)
-    obs_i_l: List[int] = []
-    obs_k_l: List[int] = []
-    for ti, tr in enumerate(tracks):
-        items = sorted((id_to_idx[iid], kidx) for iid, kidx in tr.items())
-        for img_i, kidx in items:
-            obs_i_l.append(img_i)
-            obs_k_l.append(kidx)
-        starts[ti + 1] = len(obs_i_l)
-    return _TrackCSR(
-        starts=starts,
-        obs_img=np.asarray(obs_i_l, dtype=np.int32),
-        obs_kidx=np.asarray(obs_k_l, dtype=np.int32),
+    lens = np.fromiter((len(tr) for tr in tracks), dtype=np.int64, count=t_num)
+    starts = np.empty((t_num + 1,), dtype=np.int64)
+    starts[0] = 0
+    np.cumsum(lens, out=starts[1:])
+    total = int(starts[-1])
+    if total == 0:
+        return _TrackCSR(
+            starts=starts,
+            obs_img=np.empty((0,), dtype=np.int32),
+            obs_kidx=np.empty((0,), dtype=np.int32),
+        )
+
+    raw_i = np.fromiter(chain.from_iterable(tracks), dtype=np.int64, count=total)
+    raw_k = np.fromiter(
+        chain.from_iterable(tr.values() for tr in tracks), dtype=np.int32, count=total
     )
+
+    keys_arr = np.fromiter(id_to_idx.keys(), dtype=np.int64, count=len(id_to_idx))
+    vals_arr = np.fromiter(id_to_idx.values(), dtype=np.int32, count=len(id_to_idx))
+    min_id = int(keys_arr.min())
+    max_id = int(keys_arr.max())
+    if max_id - min_id <= 1_000_000:
+        lut = np.empty(max_id - min_id + 1, dtype=np.int32)
+        lut[keys_arr - min_id] = vals_arr
+        obs_i = lut[raw_i - min_id]
+    else:
+        order_k = np.argsort(keys_arr)
+        obs_i = vals_arr[order_k][np.searchsorted(keys_arr[order_k], raw_i)]
+
+    if total > 1:
+        track_ids = np.repeat(np.arange(t_num, dtype=np.int64), lens)
+        stride = int(vals_arr.max()) + 1 if vals_arr.size > 0 else 1
+        sort_keys = track_ids * stride + obs_i.astype(np.int64)
+        if not bool(np.all(sort_keys[:-1] <= sort_keys[1:])):
+            perm = np.argsort(sort_keys, kind="quicksort")
+            obs_i = obs_i[perm]
+            raw_k = raw_k[perm]
+
+    return _TrackCSR(starts=starts, obs_img=obs_i, obs_kidx=raw_k)
 
 
 def _csr_to_tracks(
@@ -244,11 +277,12 @@ def _csr_to_tracks(
     t_num = csr.num_tracks
     if t_num == 0:
         return []
-    starts = csr.starts
-    oi_l = csr.obs_img.tolist()
+    starts_l = csr.starts.tolist()
+    cid_map = [int(c) for c in comp_ids]
+    oi_cids = [cid_map[i] for i in csr.obs_img.tolist()]
     ok_l = csr.obs_kidx.tolist()
     return [
-        {int(comp_ids[oi_l[m]]): int(ok_l[m]) for m in range(int(starts[t]), int(starts[t + 1]))}
+        dict(zip(oi_cids[starts_l[t] : starts_l[t + 1]], ok_l[starts_l[t] : starts_l[t + 1]]))
         for t in range(t_num)
     ]
 

@@ -1073,19 +1073,28 @@ class GlobalSfMMapper(_PlanarEdgesMixin):
         )
 
         all_obs_iids = comp_ids_arr[f_oi]
-        starts_f = csr_f.starts
-        for p_idx in range(n_pts_f):
-            pid = p_idx + 1
-            s0 = int(starts_f[p_idx])
-            s1 = int(starts_f[p_idx + 1])
-            rec.points3D[pid] = Point3D(
+        pts_f_own = pts_f.copy()
+        f_ok_own = np.array(f_ok, dtype=np.int32, copy=True)
+        starts_list = csr_f.starts.tolist()
+        errs_list = mean_errs.tolist()
+        rec.points3D = {
+            pid: Point3D(
                 point3D_id=pid,
-                xyz=pts_f[p_idx].copy(),
-                rgb=rgbs_final[p_idx].copy(),
-                error=float(mean_errs[p_idx]),
-                image_ids=all_obs_iids[s0:s1].copy(),
-                point2D_idxs=f_ok[s0:s1].copy(),
+                xyz=xyz_row,
+                rgb=rgb_row,
+                error=err,
+                image_ids=all_obs_iids[s0:s1],
+                point2D_idxs=f_ok_own[s0:s1],
             )
+            for pid, xyz_row, rgb_row, err, s0, s1 in zip(
+                range(1, n_pts_f + 1),
+                pts_f_own,
+                rgbs_final,
+                errs_list,
+                starts_list,
+                starts_list[1:],
+            )
+        }
 
         qvecs_all = rotmat_to_qvec_np(Rs) if N > 0 else np.zeros((0, 4), dtype=np.float64)
         for idx, iid in enumerate(comp_ids):

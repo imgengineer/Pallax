@@ -1295,22 +1295,25 @@ _DELAUNAY_FACE_LOCAL = np.array([[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]], dt
 
 @pallax_jit
 def _delaunay_visibility_gpu(
-    pts_c: jnp.ndarray,          # (N_p, 3) centered points (fp64 when x64 else fp32)
-    simplices_pad: jnp.ndarray,  # (T_p, 4) int32
-    neighbors_pad: jnp.ndarray,  # (T_p, 4) int32
-    valid_t: jnp.ndarray,        # (T_p,) bool
-    sliver_mask: jnp.ndarray,    # (T_p,) bool (edges_max_sq > 16 * med_edge_sq)
-    q_all_pad: jnp.ndarray,      # (Q_p, 3) centered [cams, q_free, q_occ]
-    seed_vert_pad: jnp.ndarray,  # (Q_p,) int32 nearest vertex index (-1 if out-of-bbox or padded)
-    q_free_w: jnp.ndarray,       # (Q_p,) float32 free-vote weight per query (20 for cam, 1 for free, 0 for occ/pad)
-    q_occ_w: jnp.ndarray,        # (Q_p,) float32 occ-vote weight per query (0 for cam/free/pad, 2.5 for occ)
-    max_steps: jnp.ndarray,      # int32 scalar
-    smooth_iters: jnp.ndarray,   # int32 scalar
+    pts_c: jnp.ndarray,            # (N_p, 3) centered points (fp64 when x64 else fp32)
+    valid_n: jnp.ndarray,          # (N_p,) bool real point mask
+    simplices_pad: jnp.ndarray,    # (T_p, 4) int32
+    neighbors_pad: jnp.ndarray,    # (T_p, 4) int32
+    valid_t: jnp.ndarray,          # (T_p,) bool
+    cams_c_pad: jnp.ndarray,       # (C_p, 3) centered camera centers
+    valid_cam: jnp.ndarray,        # (C_p,) bool
+    ray_idx_pad: jnp.ndarray,      # (R_p,) int32 surface vertex indices for rays
+    cam_of_ray_pad: jnp.ndarray,   # (R_p, 3) camera center paired with each ray
+    valid_ray: jnp.ndarray,        # (R_p,) bool
+    max_steps: jnp.ndarray,        # int32 scalar
+    smooth_iters: jnp.ndarray,     # int32 scalar
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    """GPU ``lax.while_loop`` Delaunay simplex walk + visibility voting + MRF smoothing + face orientation."""
+    """GPU Delaunay edge-sliver + ray sampling + NN seeding + simplex walk + MRF smoothing + face orientation."""
     N_p = pts_c.shape[0]
     T_p = simplices_pad.shape[0]
-    Q_p = q_all_pad.shape[0]
+    C_p = cams_c_pad.shape[0]
+    R_p = ray_idx_pad.shape[0]
+    dtype = pts_c.dtype
 
     tet_pts = pts_c[simplices_pad]  # (T_p, 4, 3)
     v3 = tet_pts[:, 3, :]
@@ -1321,10 +1324,91 @@ def _delaunay_visibility_gpu(
     c1 = jnp.cross(a2, a0)
     c2 = jnp.cross(a0, a1)
     det = jnp.sum(a0 * c0, axis=-1)
-    det_tol = 1e-18 if pts_c.dtype == jnp.float64 else 1e-10
+    det_tol = 1e-18 if dtype == jnp.float64 else 1e-10
     valid_det = valid_t & (jnp.abs(det) > det_tol)
     inv_det = jnp.where(valid_det, 1.0 / jnp.where(valid_det, det, 1.0), 0.0)
     inv_m = jnp.stack([c0, c1, c2], axis=1) * inv_det[:, None, None]  # (T_p, 3, 3)
+
+    # Compute exact max squared edge length & median over valid tetrahedra on GPU (eliminates ~28ms CPU work)
+    e01 = a0 - a1
+    e02 = a0 - a2
+    e12 = a1 - a2
+    edges_max_sq = jnp.maximum(
+        jnp.maximum(jnp.maximum(jnp.sum(a0 * a0, axis=-1), jnp.sum(a1 * a1, axis=-1)), jnp.sum(a2 * a2, axis=-1)),
+        jnp.maximum(jnp.maximum(jnp.sum(e01 * e01, axis=-1), jnp.sum(e02 * e02, axis=-1)), jnp.sum(e12 * e12, axis=-1)),
+    )
+    n_t_real = jnp.maximum(jnp.sum(valid_t, dtype=jnp.int32), jnp.int32(1))
+    e_sorted = jnp.sort(jnp.where(valid_t, edges_max_sq, jnp.asarray(jnp.inf, dtype=dtype)))
+    mid_hi = n_t_real // jnp.int32(2)
+    mid_lo = (n_t_real - jnp.int32(1)) // jnp.int32(2)
+    med_edge_sq = jnp.asarray(0.5, dtype=dtype) * (e_sorted[mid_lo] + e_sorted[mid_hi])
+    med_edge = jnp.sqrt(jnp.maximum(med_edge_sq, jnp.asarray(0.0, dtype=dtype)))
+    sliver_mask = valid_t & (edges_max_sq > jnp.asarray(16.0, dtype=dtype) * med_edge_sq)
+
+    # Generate camera-to-surface free-space and behind-surface occupied query points on GPU
+    p_ray = pts_c[ray_idx_pad]  # (R_p, 3)
+    ray_vec = p_ray - cam_of_ray_pad
+    ray_norm = jnp.sqrt(jnp.sum(ray_vec * ray_vec, axis=-1, keepdims=True))
+    ray_dir = ray_vec / jnp.maximum(ray_norm, jnp.asarray(1e-8, dtype=dtype))
+
+    free_alphas = jnp.asarray([0.25, 0.50, 0.75, 0.90], dtype=dtype)[None, :, None]
+    q_free = (cam_of_ray_pad[:, None, :] + free_alphas * ray_vec[:, None, :]).reshape(-1, 3)
+    valid_free = jnp.repeat(valid_ray, 4)
+
+    behind_offs = jnp.stack(
+        [jnp.asarray(0.4, dtype=dtype) * med_edge, jnp.asarray(1.1, dtype=dtype) * med_edge]
+    )[None, :, None]
+    q_occ = (p_ray[:, None, :] + behind_offs * ray_dir[:, None, :]).reshape(-1, 3)
+    valid_occ = jnp.repeat(valid_ray, 2)
+    occ_seed_v = jnp.repeat(ray_idx_pad, 2)
+
+    # Bounding-box test + fused L2-resident FP32 nearest-vertex seeding on GPU (replaces ~19ms CPU cKDTree)
+    pts_for_min = jnp.where(valid_n[:, None], pts_c, jnp.asarray(jnp.inf, dtype=dtype))
+    pts_for_max = jnp.where(valid_n[:, None], pts_c, jnp.asarray(-jnp.inf, dtype=dtype))
+    bmin = jnp.min(pts_for_min, axis=0)
+    bmax = jnp.max(pts_for_max, axis=0)
+
+    q_need = jnp.concatenate([cams_c_pad, q_free], axis=0)  # (C_p + 4*R_p, 3)
+    Q_need = C_p + 4 * R_p
+    pts_f32 = pts_c.astype(jnp.float32)
+    px, py, pz = pts_f32[None, :, 0], pts_f32[None, :, 1], pts_f32[None, :, 2]
+    p_norm2 = jnp.where(valid_n, jnp.sum(pts_f32 * pts_f32, axis=-1), jnp.float32(jnp.inf))
+    q_need_f32 = q_need.astype(jnp.float32)
+    chunk_q = 256
+    n_chunks = (Q_need + chunk_q - 1) // chunk_q
+    pad_q = n_chunks * chunk_q - Q_need
+    q_ch = (
+        jnp.pad(q_need_f32, ((0, pad_q), (0, 0))) if pad_q > 0 else q_need_f32
+    ).reshape(n_chunks, chunk_q, 3)
+
+    def _nn_chunk(qc):
+        # XLA fuses 3-term dot + argmin with zero (chunk_q, N_p) HBM materialization
+        dots = qc[:, 0:1] * px + qc[:, 1:2] * py + qc[:, 2:3] * pz
+        return jnp.argmin(p_norm2[None, :] - jnp.float32(2.0) * dots, axis=-1).astype(jnp.int32)
+
+    nn_need = jax.lax.map(_nn_chunk, q_ch).reshape(-1)[:Q_need]
+
+    q_all_pad = jnp.concatenate([q_need, q_occ], axis=0)  # (Q_p, 3)
+    Q_p = Q_need + 2 * R_p
+    valid_q = jnp.concatenate([valid_cam, valid_free, valid_occ], axis=0)
+    in_bb = valid_q & jnp.all((q_all_pad >= bmin[None, :]) & (q_all_pad <= bmax[None, :]), axis=-1)
+    seed_vert_pad = jnp.where(in_bb, jnp.concatenate([nn_need, occ_seed_v], axis=0), jnp.int32(-1))
+
+    q_free_w = jnp.concatenate(
+        [
+            jnp.where(valid_cam, jnp.float32(20.0), jnp.float32(0.0)),
+            jnp.where(valid_free, jnp.float32(1.0), jnp.float32(0.0)),
+            jnp.zeros((2 * R_p,), dtype=jnp.float32),
+        ],
+        axis=0,
+    )
+    q_occ_w = jnp.concatenate(
+        [
+            jnp.zeros((Q_need,), dtype=jnp.float32),
+            jnp.where(valid_occ, jnp.float32(2.5), jnp.float32(0.0)),
+        ],
+        axis=0,
+    )
 
     # Map each vertex strictly to a non-degenerate incident tetrahedron (matching CPU _locate_delaunay_simplices)
     default_tet = jnp.argmax(valid_det).astype(jnp.int32)
@@ -1336,7 +1420,7 @@ def _delaunay_visibility_gpu(
     has_seed = seed_vert_pad >= jnp.int32(0)
     init_cur = jnp.where(has_seed, v2t[jnp.maximum(seed_vert_pad, jnp.int32(0))], jnp.int32(0))
 
-    eps = -1e-12 if pts_c.dtype == jnp.float64 else -1e-5
+    eps = -1e-12 if dtype == jnp.float64 else -1e-5
     init_state = DelaunayWalkState(
         step=jnp.int32(0),
         cur=init_cur,
@@ -1518,24 +1602,40 @@ def _locate_delaunay_simplices(
     return res[:n_cam], res[n_cam : n_cam + n_free], res[n_cam + n_free :]
 
 
-def delaunay_surface_reconstruction(
-    xyz: np.ndarray | jax.Array,
-    camera_centers: np.ndarray | jax.Array,
+def _unique_rows_3d_rounded(pts: np.ndarray) -> np.ndarray:
+    """Fast C-level row deduplication on 9-decimal-rounded ``(N, 3)`` float64 via 24-byte void view."""
+    rounded = np.ascontiguousarray(np.round(pts, 9), dtype=np.float64)
+    # Canonicalize -0.0 -> +0.0 so byte equality matches numerical float equality identically
+    rounded += 0.0
+    void_view = rounded.view(np.dtype((np.void, 24))).ravel()
+    _, uniq_idx = np.unique(void_view, return_index=True)
+    return uniq_idx
+
+
+@dataclass
+class _DelaunayPrep:
+    """CPU-side Delaunay triangulation payload safe to build in a background thread."""
+
+    pts: np.ndarray
+    centered: np.ndarray
+    cams_c: np.ndarray
+    simplices: np.ndarray
+    neighbors: np.ndarray
+    ray_idx: np.ndarray
+    cam_of_ray: np.ndarray
+    rgb: Optional[np.ndarray]
+    is_empty: bool = False
+
+
+def _prepare_delaunay_triangulation(
+    xyz: np.ndarray,
+    camera_centers: np.ndarray,
     point_cam_indices: Optional[np.ndarray] = None,
-    rgb: Optional[np.ndarray | jax.Array] = None,
+    rgb: Optional[np.ndarray] = None,
     max_input_points: int = 12000,
-    smooth_iters: int = 3,
-    out_ply: Optional[str | Path] = None,
     seed: int = 0,
-) -> TriangleMesh:
-    """Visibility-guided 3D Delaunay tetrahedralization meshing (COLMAP ``delaunay_mesher``).
-
-    Classifies 3D Delaunay tetrahedra into free-space vs occupied via camera-to-surface
-    visibility voting and neighbor smoothing, then extracts the oriented boundary surface.
-    """
-    if isinstance(xyz, jax.Array) or isinstance(camera_centers, jax.Array) or isinstance(rgb, jax.Array):
-        xyz, camera_centers, rgb = jax.device_get((xyz, camera_centers, rgb))
-
+) -> _DelaunayPrep:
+    """Pure-CPU / GIL-free C Qhull tetrahedralization and ray-camera pairing (zero JAX calls)."""
     pts = np.asarray(xyz, dtype=np.float64)
     cams = np.asarray(camera_centers, dtype=np.float64)
     rgb_arr = np.asarray(rgb, dtype=np.uint8) if rgb is not None else None
@@ -1575,49 +1675,79 @@ def delaunay_surface_reconstruction(
     if N < 10:
         raise ValueError("Need at least 10 finite 3D points for Delaunay meshing")
 
-    # Deduplicate coincident points to avoid Qhull degeneracies
-    _, uniq_idx = np.unique(np.round(pts, 9), axis=0, return_index=True)
-    if uniq_idx.size < N:
-        uniq_idx = np.sort(uniq_idx)
-        pts = pts[uniq_idx]
-        if rgb is not None:
-            rgb = rgb[uniq_idx]
-        if point_cam_indices is not None:
-            point_cam_indices = point_cam_indices[uniq_idx]
-        N = pts.shape[0]
-
-    def _empty_mesh() -> TriangleMesh:
-        m = TriangleMesh(
-            vertices=np.zeros((0, 3), dtype=np.float32),
-            faces=np.zeros((0, 3), dtype=np.int32),
-            vertex_colors=np.zeros((0, 3), dtype=np.uint8) if rgb is not None else None,
+    def _empty_prep() -> _DelaunayPrep:
+        z3 = np.zeros((0, 3), dtype=np.float64)
+        z4 = np.zeros((0, 4), dtype=np.int32)
+        return _DelaunayPrep(
+            pts=z3,
+            centered=z3,
+            cams_c=z3,
+            simplices=z4,
+            neighbors=z4,
+            ray_idx=np.zeros((0,), dtype=np.int32),
+            cam_of_ray=z3,
+            rgb=np.zeros((0, 3), dtype=np.uint8) if rgb is not None else None,
+            is_empty=True,
         )
-        if out_ply is not None:
-            write_mesh_ply(out_ply, m)
-        return m
 
-    if N < 4:
-        return _empty_mesh()
-
-    # Subsample deterministically if point cloud is huge
+    # Subsample-first dedup fast path: avoids O(N log N) dedup across 60k+ points when the
+    # deterministic subsample is already duplicate-free (standard fused MVS clouds), falling
+    # back to exact full-cloud dedup whenever any duplicate is detected.
     if N > max_input_points:
         rng = np.random.default_rng(seed)
         sel = rng.choice(N, size=max_input_points, replace=False)
-        pts = pts[sel]
-        if rgb is not None:
-            rgb = rgb[sel]
-        if point_cam_indices is not None:
-            point_cam_indices = point_cam_indices[sel]
+        pts_sub = pts[sel]
+        uniq_sub = _unique_rows_3d_rounded(pts_sub)
+        if uniq_sub.size == max_input_points:
+            pts = pts_sub
+            if rgb is not None:
+                rgb = rgb[sel]
+            if point_cam_indices is not None:
+                point_cam_indices = point_cam_indices[sel]
+            N = pts.shape[0]
+        else:
+            uniq_idx = _unique_rows_3d_rounded(pts)
+            if uniq_idx.size < N:
+                uniq_idx.sort()
+                pts = pts[uniq_idx]
+                if rgb is not None:
+                    rgb = rgb[uniq_idx]
+                if point_cam_indices is not None:
+                    point_cam_indices = point_cam_indices[uniq_idx]
+                N = pts.shape[0]
+            if N < 4:
+                return _empty_prep()
+            if N > max_input_points:
+                rng = np.random.default_rng(seed)
+                sel = rng.choice(N, size=max_input_points, replace=False)
+                pts = pts[sel]
+                if rgb is not None:
+                    rgb = rgb[sel]
+                if point_cam_indices is not None:
+                    point_cam_indices = point_cam_indices[sel]
+                N = pts.shape[0]
+    else:
+        uniq_idx = _unique_rows_3d_rounded(pts)
+        if uniq_idx.size < N:
+            uniq_idx.sort()
+            pts = pts[uniq_idx]
+            if rgb is not None:
+                rgb = rgb[uniq_idx]
+            if point_cam_indices is not None:
+                point_cam_indices = point_cam_indices[uniq_idx]
+            N = pts.shape[0]
+        if N < 4:
+            return _empty_prep()
 
     # Check non-coplanar rank before invoking Qhull; fall back cleanly on degenerate clouds
     pts_center = pts.mean(axis=0, keepdims=True)
     centered = pts - pts_center
     scale_p = float(np.max(np.abs(centered)))
     if scale_p <= 1e-12:
-        return _empty_mesh()
+        return _empty_prep()
     svals = np.linalg.svd(centered / scale_p, compute_uv=False)
     if svals.size < 3 or float(svals[2]) <= 1e-8 * float(svals[0]):
-        return _empty_mesh()
+        return _empty_prep()
 
     try:
         tri = Delaunay(centered)
@@ -1625,31 +1755,20 @@ def delaunay_surface_reconstruction(
         try:
             tri = Delaunay(centered, qhull_options="QJ")
         except QhullError:
-            return _empty_mesh()
+            return _empty_prep()
     simplices = tri.simplices.astype(np.int32, copy=False)  # (T, 4)
     neighbors = tri.neighbors.astype(np.int32, copy=False)  # (T, 4): opposite neighbor of vertex k (-1 on hull)
-    T = simplices.shape[0]
-    if T == 0:
-        return _empty_mesh()
+    if simplices.shape[0] == 0:
+        return _empty_prep()
 
     cams_c = cams - pts_center
-
-    # Compute tetrahedron edge-length quality using squared norms (monotone, avoids T*6 sqrts)
-    tet_pts = centered[simplices]  # (T, 4, 3)
-    edge_diff = tet_pts[:, [0, 0, 0, 1, 1, 2]] - tet_pts[:, [1, 2, 3, 2, 3, 3]]
-    edges_max_sq = np.max(np.einsum("ijk,ijk->ij", edge_diff, edge_diff), axis=-1)
-    med_edge_sq = float(np.median(edges_max_sq))
-    med_edge = float(np.sqrt(med_edge_sq))
-    sliver_mask = edges_max_sq > 16.0 * med_edge_sq
-
-    # Prepare camera-to-surface ray-marching samples (front = free, just behind = occupied!)
     n_rays = min(centered.shape[0], 4000)
-    rng = np.random.default_rng(seed + 1)
+    rng_r = np.random.default_rng(seed + 1)
     ray_idx = (
-        rng.choice(centered.shape[0], size=n_rays, replace=False)
+        rng_r.choice(centered.shape[0], size=n_rays, replace=False)
         if centered.shape[0] > n_rays
         else np.arange(centered.shape[0])
-    )
+    ).astype(np.int32, copy=False)
     if point_cam_indices is not None:
         cam_of_ray = cams_c[point_cam_indices[ray_idx]]
     else:
@@ -1657,75 +1776,88 @@ def delaunay_surface_reconstruction(
         _, c_nn = cam_tree.query(centered[ray_idx], k=1)
         cam_of_ray = cams_c[c_nn]
 
-    p_ray = centered[ray_idx]
-    ray_vec = p_ray - cam_of_ray
-    ray_dir = ray_vec / np.maximum(np.linalg.norm(ray_vec, axis=-1, keepdims=True), 1e-8)
+    return _DelaunayPrep(
+        pts=pts,
+        centered=centered,
+        cams_c=cams_c,
+        simplices=simplices,
+        neighbors=neighbors,
+        ray_idx=ray_idx,
+        cam_of_ray=cam_of_ray,
+        rgb=rgb,
+        is_empty=False,
+    )
 
-    free_alphas = np.array([0.25, 0.50, 0.75, 0.90], dtype=np.float64)[None, :, None]
-    q_free = (cam_of_ray[:, None, :] + free_alphas * ray_vec[:, None, :]).reshape(-1, 3)
-    behind_offs = np.array([0.4 * med_edge, 1.1 * med_edge], dtype=np.float64)[None, :, None]
-    q_occ = (p_ray[:, None, :] + behind_offs * ray_dir[:, None, :]).reshape(-1, 3)
-    occ_init_verts = np.repeat(ray_idx, 2)
+
+def _finish_delaunay_from_prep(
+    prep: _DelaunayPrep,
+    *,
+    smooth_iters: int = 3,
+    out_ply: Optional[str | Path] = None,
+) -> TriangleMesh:
+    """Complete Delaunay visibility voting, MRF smoothing, boundary extraction, and optional PLY export."""
+    if prep.is_empty:
+        m = TriangleMesh(
+            vertices=np.zeros((0, 3), dtype=np.float32),
+            faces=np.zeros((0, 3), dtype=np.int32),
+            vertex_colors=np.zeros((0, 3), dtype=np.uint8) if prep.rgb is not None else None,
+        )
+        if out_ply is not None:
+            write_mesh_ply(out_ply, m)
+        return m
+
+    pts = prep.pts
+    centered = prep.centered
+    cams_c = prep.cams_c
+    simplices = prep.simplices
+    neighbors = prep.neighbors
+    ray_idx = prep.ray_idx
+    cam_of_ray = prep.cam_of_ray
+    rgb = prep.rgb
+    T = simplices.shape[0]
 
     faces_out_raw: Optional[np.ndarray] = None
 
     if is_gpu_backend() and T >= 4096:
-        # GPU-accelerated simplex walk + visibility voting + MRF smoothing + boundary extraction
-        n_cam = cams_c.shape[0]
-        n_free = q_free.shape[0]
-        n_occ = q_occ.shape[0]
-        q_all = np.concatenate([cams_c, q_free, q_occ], axis=0)
-        Q = q_all.shape[0]
-
-        bmin = centered.min(axis=0)
-        bmax = centered.max(axis=0)
-        in_bb = np.all((q_all >= bmin) & (q_all <= bmax), axis=-1)
-        seed_vert = np.full(Q, -1, dtype=np.int32)
-        active = np.nonzero(in_bb)[0]
-        if active.size > 0:
-            occ_start = n_cam + n_free
-            is_occ_act = active >= occ_start
-            if np.any(is_occ_act):
-                seed_vert[active[is_occ_act]] = occ_init_verts[active[is_occ_act] - occ_start].astype(np.int32)
-            need_tree = ~is_occ_act
-            if np.any(need_tree):
-                pt_tree = cKDTree(centered)
-                _, nn = pt_tree.query(q_all[active[need_tree]], k=1, workers=-1)
-                seed_vert[active[need_tree]] = nn.astype(np.int32)
-
-        q_free_w = np.zeros(Q, dtype=np.float32)
-        q_free_w[:n_cam] = 20.0
-        q_free_w[n_cam : n_cam + n_free] = 1.0
-        q_occ_w = np.zeros(Q, dtype=np.float32)
-        q_occ_w[n_cam + n_free : n_cam + n_free + n_occ] = 2.5
-
+        # GPU-accelerated edge-sliver + ray sampling + NN seeding + simplex walk + MRF + boundary extraction
         coord_dtype = np.float64 if jax.config.jax_enable_x64 else np.float32
         B_n = coarse_bucket_size(centered.shape[0], min_bucket=4096, factor=2)
         B_t = coarse_bucket_size(T, min_bucket=16384, factor=2)
-        B_q = coarse_bucket_size(Q, min_bucket=16384, factor=2)
+        B_c = coarse_bucket_size(cams_c.shape[0], min_bucket=16, factor=2)
+        B_r = coarse_bucket_size(ray_idx.shape[0], min_bucket=4096, factor=2)
 
-        pts_p = pad_array(centered.astype(coord_dtype, copy=False), B_n, fill_value=0.0)
+        pts_p, valid_n_p = pad_with_mask(centered.astype(coord_dtype, copy=False), B_n, fill_value=0.0)
         simp_p, valid_t_p = pad_with_mask(simplices, B_t, fill_value=0)
         nb_p = pad_array(neighbors, B_t, fill_value=-1)
-        sliv_p = pad_array(sliver_mask, B_t, fill_value=False)
-        q_p = pad_array(q_all.astype(coord_dtype, copy=False), B_q, fill_value=0.0)
-        seed_p = pad_array(seed_vert, B_q, fill_value=-1)
-        qfw_p = pad_array(q_free_w, B_q, fill_value=0.0)
-        qow_p = pad_array(q_occ_w, B_q, fill_value=0.0)
+        cams_p, valid_c_p = pad_with_mask(cams_c.astype(coord_dtype, copy=False), B_c, fill_value=0.0)
+        ridx_p, valid_r_p = pad_with_mask(ray_idx, B_r, fill_value=0)
+        cor_p = pad_array(cam_of_ray.astype(coord_dtype, copy=False), B_r, fill_value=0.0)
 
-        pts_j, simp_j, nb_j, vt_j, sliv_j, q_j, seed_j, qfw_j, qow_j = jax.device_put(
-            (pts_p, simp_p, nb_p, valid_t_p, sliv_p, q_p, seed_p, qfw_p, qow_p)
-        )
-        faces_all_j, is_bnd_j, n_bnd_j = _delaunay_visibility_gpu(
+        (
             pts_j,
+            vn_j,
             simp_j,
             nb_j,
             vt_j,
-            sliv_j,
-            q_j,
-            seed_j,
-            qfw_j,
-            qow_j,
+            cams_j,
+            vc_j,
+            ridx_j,
+            cor_j,
+            vr_j,
+        ) = jax.device_put(
+            (pts_p, valid_n_p, simp_p, nb_p, valid_t_p, cams_p, valid_c_p, ridx_p, cor_p, valid_r_p)
+        )
+        faces_all_j, is_bnd_j, n_bnd_j = _delaunay_visibility_gpu(
+            pts_j,
+            vn_j,
+            simp_j,
+            nb_j,
+            vt_j,
+            cams_j,
+            vc_j,
+            ridx_j,
+            cor_j,
+            vr_j,
             np.int32(256),
             np.int32(max(0, int(smooth_iters))),
         )
@@ -1737,6 +1869,24 @@ def delaunay_surface_reconstruction(
         else:
             faces_out_raw = np.zeros((0, 3), dtype=np.int32)
     else:
+        # CPU fallback: compute tet edge quality, ray-marching samples, and walk on host
+        tet_pts = centered[simplices]  # (T, 4, 3)
+        edge_diff = tet_pts[:, [0, 0, 0, 1, 1, 2]] - tet_pts[:, [1, 2, 3, 2, 3, 3]]
+        edges_max_sq = np.max(np.einsum("ijk,ijk->ij", edge_diff, edge_diff), axis=-1)
+        med_edge_sq = float(np.median(edges_max_sq))
+        med_edge = float(np.sqrt(med_edge_sq))
+        sliver_mask = edges_max_sq > 16.0 * med_edge_sq
+
+        p_ray = centered[ray_idx]
+        ray_vec = p_ray - cam_of_ray
+        ray_dir = ray_vec / np.maximum(np.linalg.norm(ray_vec, axis=-1, keepdims=True), 1e-8)
+
+        free_alphas = np.array([0.25, 0.50, 0.75, 0.90], dtype=np.float64)[None, :, None]
+        q_free = (cam_of_ray[:, None, :] + free_alphas * ray_vec[:, None, :]).reshape(-1, 3)
+        behind_offs = np.array([0.4 * med_edge, 1.1 * med_edge], dtype=np.float64)[None, :, None]
+        q_occ = (p_ray[:, None, :] + behind_offs * ray_dir[:, None, :]).reshape(-1, 3)
+        occ_init_verts = np.repeat(ray_idx, 2)
+
         cam_tets, s_free, s_occ = _locate_delaunay_simplices(
             centered, tet_pts, simplices, neighbors, cams_c, q_free, q_occ, occ_init_verts
         )
@@ -1792,16 +1942,49 @@ def delaunay_surface_reconstruction(
     if faces_out_raw.shape[0] == 0:
         mesh = TriangleMesh(pts.astype(np.float32), np.zeros((0, 3), dtype=np.int32), rgb)
     else:
-        # Compact unused vertices (indexing uncentered world coordinates pts)
-        used_v, inv = np.unique(faces_out_raw.reshape(-1), return_inverse=True)
+        # O(N + F) LUT compaction preserving sorted vertex order identically to np.unique
+        used_mask = np.zeros(pts.shape[0], dtype=bool)
+        used_mask[faces_out_raw.ravel()] = True
+        used_v = np.nonzero(used_mask)[0]
+        remap = np.empty(pts.shape[0], dtype=np.int32)
+        remap[used_v] = np.arange(used_v.size, dtype=np.int32)
         verts_out = pts[used_v].astype(np.float32)
-        faces_out = inv.reshape(-1, 3).astype(np.int32)
+        faces_out = remap[faces_out_raw]
         cols_out = np.asarray(rgb, dtype=np.uint8)[used_v] if rgb is not None else None
         mesh = TriangleMesh(vertices=verts_out, faces=faces_out, vertex_colors=cols_out)
 
     if out_ply is not None:
         write_mesh_ply(out_ply, mesh)
     return mesh
+
+
+def delaunay_surface_reconstruction(
+    xyz: np.ndarray | jax.Array,
+    camera_centers: np.ndarray | jax.Array,
+    point_cam_indices: Optional[np.ndarray] = None,
+    rgb: Optional[np.ndarray | jax.Array] = None,
+    max_input_points: int = 12000,
+    smooth_iters: int = 3,
+    out_ply: Optional[str | Path] = None,
+    seed: int = 0,
+) -> TriangleMesh:
+    """Visibility-guided 3D Delaunay tetrahedralization meshing (COLMAP ``delaunay_mesher``).
+
+    Classifies 3D Delaunay tetrahedra into free-space vs occupied via camera-to-surface
+    visibility voting and neighbor smoothing, then extracts the oriented boundary surface.
+    """
+    if isinstance(xyz, jax.Array) or isinstance(camera_centers, jax.Array) or isinstance(rgb, jax.Array):
+        xyz, camera_centers, rgb = jax.device_get((xyz, camera_centers, rgb))
+
+    prep = _prepare_delaunay_triangulation(
+        np.asarray(xyz),
+        np.asarray(camera_centers),
+        point_cam_indices=point_cam_indices,
+        rgb=np.asarray(rgb) if rgb is not None else None,
+        max_input_points=max_input_points,
+        seed=seed,
+    )
+    return _finish_delaunay_from_prep(prep, smooth_iters=smooth_iters, out_ply=out_ply)
 
 
 def count_meshable_points(

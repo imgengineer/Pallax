@@ -190,23 +190,41 @@ def _extract_octave_jax(
         )
         Hp, Wp = sc_pad.shape[1], sc_pad.shape[2]
         Hy, Wx = Hp // bh, Wp // bw
-        # Pass 1: contiguous x-blocks (zero 3D transpose)
+        # Pass 1: contiguous 4-wide x-blocks via explicit 4-way compare-select (bit-exact
+        # first-max tie-breaking, pure elementwise loop fusion — avoids XLA's 4-wide row-reduction
+        # emitter which spawns 437k 256-thread blocks with 87.5% idle lanes on octave 0).
         sx = sc_pad.reshape(S_d, Hp, Wx, bw)
-        ix = jnp.argmax(sx, axis=-1)
-        vx = jnp.max(sx, axis=-1)
-        # Pass 2: y-blocks
+        v0, v1, v2, v3 = sx[..., 0], sx[..., 1], sx[..., 2], sx[..., 3]
+        g01 = v1 > v0
+        v01 = jnp.where(g01, v1, v0)
+        i01 = jnp.where(g01, jnp.uint8(1), jnp.uint8(0))
+        g23 = v3 > v2
+        v23 = jnp.where(g23, v3, v2)
+        i23 = jnp.where(g23, jnp.uint8(3), jnp.uint8(2))
+        g_x = v23 > v01
+        vx = jnp.where(g_x, v23, v01)
+        ix = jnp.where(g_x, i23, i01)
+        # Pass 2: 4-wide y-blocks via explicit 4-way compare-select
         vy = vx.reshape(S_d, Hy, bh, Wx)
-        iy = jnp.argmax(vy, axis=2)
-        vt = jnp.max(vy, axis=2)
+        r0, r1, r2, r3 = vy[:, :, 0, :], vy[:, :, 1, :], vy[:, :, 2, :], vy[:, :, 3, :]
+        h01 = r1 > r0
+        u01 = jnp.where(h01, r1, r0)
+        j01 = jnp.where(h01, jnp.uint8(1), jnp.uint8(0))
+        h23 = r3 > r2
+        u23 = jnp.where(h23, r3, r2)
+        j23 = jnp.where(h23, jnp.uint8(3), jnp.uint8(2))
+        h_y = u23 > u01
+        vt = jnp.where(h_y, u23, u01)
+        iy = jnp.where(h_y, j23, j01)
         top_vals, top_tile = jax.lax.top_k(vt.reshape(-1), K)
         hw_t = Hy * Wx
         ts = top_tile // hw_t
         rem_t = top_tile % hw_t
         ty = rem_t // Wx
         tx = rem_t % Wx
-        loc_y = iy[ts, ty, tx]
+        loc_y = iy[ts, ty, tx].astype(jnp.int32)
         y_local = ty * bh + loc_y
-        loc_x = ix[ts, y_local, tx]
+        loc_x = ix[ts, y_local, tx].astype(jnp.int32)
         x_local = tx * bw + loc_x
         cand_s = ts + 1
         cand_y = jnp.minimum(y_local, H2 - 1) + 1
@@ -1147,10 +1165,15 @@ def enqueue_sift_from_gray(
     if is_jax:
         img = _sanitize_and_pad_gray_jax(gray, h_pad - h_in, w_pad - w_in)
     else:
-        if not np.all(np.isfinite(gray_arr)):
+        if not (np.isfinite(float(gray_arr.min())) and np.isfinite(float(gray_arr.max()))):
             gray_arr = np.nan_to_num(gray_arr, nan=0.0, posinf=1.0, neginf=0.0)
         if h_pad != h_in or w_pad != w_in:
-            gray_in = np.pad(gray_arr, ((0, h_pad - h_in), (0, w_pad - w_in)), mode="edge")
+            gray_in = np.empty((h_pad, w_pad), dtype=np.float32)
+            gray_in[:h_in, :w_in] = gray_arr
+            if w_pad > w_in:
+                gray_in[:h_in, w_in:] = gray_arr[:, -1:]
+            if h_pad > h_in:
+                gray_in[h_in:, :] = gray_in[h_in - 1 : h_in, :]
         else:
             gray_in = gray_arr
         img = jnp.asarray(gray_in, dtype=jnp.float32)
@@ -1275,8 +1298,15 @@ def finalize_sift_from_pending(state) -> ImageFeatures:
         kp_c = np.ascontiguousarray(kpts_np[:n_keep], dtype=np.float32)
         ds_c = np.ascontiguousarray(descs_np[:n_keep], dtype=np.float32)
         sc_c = np.ascontiguousarray(scores_np[:n_keep], dtype=np.float32)
-        fin = np.all(np.isfinite(kp_c), axis=-1) & np.all(np.isfinite(ds_c), axis=-1) & np.isfinite(sc_c)
-        if not np.all(fin):
+        if not (
+            np.isfinite(float(kp_c.min()))
+            and np.isfinite(float(kp_c.max()))
+            and np.isfinite(float(ds_c.min()))
+            and np.isfinite(float(ds_c.max()))
+            and np.isfinite(float(sc_c.min()))
+            and np.isfinite(float(sc_c.max()))
+        ):
+            fin = np.all(np.isfinite(kp_c), axis=-1) & np.all(np.isfinite(ds_c), axis=-1) & np.isfinite(sc_c)
             kp_c, ds_c, sc_c = kp_c[fin], ds_c[fin], sc_c[fin]
         return ImageFeatures(
             keypoints=kp_c,
@@ -1629,13 +1659,19 @@ def extract_sift_batch_gpu(
                 ]
             h_in, w_in = int(first_shape[0]), int(first_shape[1])
             arr = np.stack(np_grays, axis=0)
-            if not np.all(np.isfinite(arr)):
+            if not (np.isfinite(float(arr.min())) and np.isfinite(float(arr.max()))):
                 arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
             use_pad = _use_sift_gpu_pad()
             h_pad = _sift_pad_bucket_dim(h_in, align=64) if use_pad else h_in
             w_pad = _sift_pad_bucket_dim(w_in, align=64) if use_pad else w_in
             if h_pad != h_in or w_pad != w_in:
-                arr = np.pad(arr, ((0, 0), (0, h_pad - h_in), (0, w_pad - w_in)), mode="edge")
+                padded = np.empty((arr.shape[0], h_pad, w_pad), dtype=np.float32)
+                padded[:, :h_in, :w_in] = arr
+                if w_pad > w_in:
+                    padded[:, :h_in, w_in:] = arr[:, :, -1:]
+                if h_pad > h_in:
+                    padded[:, h_in:, :] = padded[:, h_in - 1 : h_in, :]
+                arr = padded
             if sharding is not None:
                 n_dev = len(sharding.mesh.devices.flat)
                 rem = N % n_dev

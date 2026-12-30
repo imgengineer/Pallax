@@ -226,15 +226,15 @@ def _pack_prep_chunk(
         arr_np_dt = np.float32 if (fp32_only or px_only) else ctx.np_dtype
         arr_j_dt = jnp.float32 if (fp32_only or px_only) else ctx.dtype
         px_src = ctx.px32_by_img if (fp32_only or px_only) else ctx.px_u_by_img
-        px1_all = np.zeros((P_target, B_uni, 2), dtype=arr_np_dt)
-        px2_all = np.zeros((P_target, B_uni, 2), dtype=arr_np_dt)
+        px1_all = np.empty((P_target, B_uni, 2), dtype=arr_np_dt)
+        px2_all = np.empty((P_target, B_uni, 2), dtype=arr_np_dt)
         if not px_only:
             uv_src = ctx.uv32_by_img if fp32_only else ctx.uv_by_img
             K_src = ctx.K32_by_cam if fp32_only else ctx.K_by_cam
-            uv1_all = np.zeros((P_target, B_uni, 2), dtype=arr_np_dt)
-            uv2_all = np.zeros((P_target, B_uni, 2), dtype=arr_np_dt)
-            K1_all = np.zeros((P_target, 3, 3), dtype=arr_np_dt)
-            K2_all = np.zeros((P_target, 3, 3), dtype=arr_np_dt)
+            uv1_all = np.empty((P_target, B_uni, 2), dtype=arr_np_dt)
+            uv2_all = np.empty((P_target, B_uni, 2), dtype=arr_np_dt)
+            K1_all = np.empty((P_target, 3, 3), dtype=arr_np_dt)
+            K2_all = np.empty((P_target, 3, 3), dtype=arr_np_dt)
         for k_i, rec in enumerate(sub_records):
             if isinstance(rec, dict):
                 i, j = rec["pair"]
@@ -248,9 +248,15 @@ def _pack_prep_chunk(
             m1 = matches[:, 1]
             px1_all[k_i, :M] = px_src[i][m0]
             px2_all[k_i, :M] = px_src[j][m1]
+            if M < B_uni:
+                px1_all[k_i, M:] = 0.0
+                px2_all[k_i, M:] = 0.0
             if not px_only:
                 uv1_all[k_i, :M] = uv_src[i][m0]
                 uv2_all[k_i, :M] = uv_src[j][m1]
+                if M < B_uni:
+                    uv1_all[k_i, M:] = 0.0
+                    uv2_all[k_i, M:] = 0.0
                 K1_all[k_i] = K_src[c1]
                 K2_all[k_i] = K_src[c2]
             vm_all[k_i, :M] = True
@@ -505,10 +511,50 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
     cfg = ctx.cfg
     max_pair_chunk, P_b = _compute_pair_chunk_size(K_cand, ctx.stage1_n, B_uni, ctx.n_dev)
 
-    # Wave 1: Double-buffered batched Essential RANSAC (FP32-direct when 8-pt!)
+    # Wave 1: Double-buffered batched Essential RANSAC (reuse GPU-packed chunk across waves when K_cand <= P_b)
     wave1 = []
-    use_fp32_w1 = ctx.solver_mode != "5pt"
+    reuse_w1_gpu = (ctx.sharding is None) and (K_cand <= P_b)
+    use_fp32_w1 = (ctx.solver_mode != "5pt") and (not reuse_w1_gpu)
+    w1_gpu_cache = None
     prev_w1 = None
+
+    def _gather_from_w1_gpu(items_list, seeds_list, P_target: int, *, px_only: bool = False):
+        assert w1_gpu_cache is not None
+        K1_c, K2_c, uv1_c, uv2_c, px1_c, px2_c, vm_c = w1_gpu_cache
+        k_sub = len(items_list)
+        ms_arr = np.empty((P_target,), dtype=np.int32)
+        sd_arr = np.empty((P_target,), dtype=np.int32)
+        slots = np.empty((P_target,), dtype=np.int32)
+        is_identity = (P_target == P_b) and (k_sub == K_cand)
+        for loc_i, it in enumerate(items_list):
+            sl = int(it["w1_slot"])
+            slots[loc_i] = sl
+            if is_identity and sl != loc_i:
+                is_identity = False
+            ms_arr[loc_i] = int(it["M"])
+            sd_arr[loc_i] = int(seeds_list[loc_i])
+        if k_sub < P_target:
+            slots[k_sub:] = slots[k_sub - 1]
+            ms_arr[k_sub:] = ms_arr[k_sub - 1]
+            sd_arr[k_sub:] = sd_arr[k_sub - 1]
+        if is_identity:
+            if px_only:
+                return None, None, None, None, px1_c, px2_c, vm_c, ms_arr, sd_arr
+            return K1_c, K2_c, uv1_c, uv2_c, px1_c, px2_c, vm_c, ms_arr, sd_arr
+        slots_j = jax.device_put(slots)
+        if px_only:
+            return None, None, None, None, px1_c[slots_j], px2_c[slots_j], vm_c[slots_j], ms_arr, sd_arr
+        return (
+            K1_c[slots_j],
+            K2_c[slots_j],
+            uv1_c[slots_j],
+            uv2_c[slots_j],
+            px1_c[slots_j],
+            px2_c[slots_j],
+            vm_c[slots_j],
+            ms_arr,
+            sd_arr,
+        )
 
     def _drain_w1(sub_cands_d, K_sub_d, E1_b_d, in1_b_d, cost1_b_d, n1_b_d):
         E1_h, in1_h, n1_h, cost1_h = jax.device_get((E1_b_d, in1_b_d, n1_b_d, cost1_b_d))
@@ -524,6 +570,7 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
                     "M": M,
                     "c1": c1,
                     "c2": c2,
+                    "w1_slot": k_i,
                     "seed_offset": pair_idx * 37 + i * 7 + j,
                     "E_32_np": E1_np[k_i],
                     "in_e_np": in1_np[k_i],
@@ -539,6 +586,8 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
         K1_b, K2_b, uv1_b, uv2_b, px1_b, px2_b, vm_b, ms_all, seeds_all = _pack_prep_chunk(
             sub_cands, seeds_w1, P_b, B_uni, ctx, fp32_only=use_fp32_w1
         )
+        if reuse_w1_gpu:
+            w1_gpu_cache = (K1_b, K2_b, uv1_b, uv2_b, px1_b, px2_b, vm_b)
         ms_j, sd_j = ctx.put_sharded_tuple(((ms_all, jnp.int32), (seeds_all, jnp.int32)))
         if ctx.solver_mode == "5pt":
             E1_b, in1_b, cost1_b, n1_b = _ransac_essential_5pt_sampled_batch_gpu(
@@ -621,9 +670,14 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
         k_t = len(sub_t)
         items_t = [it for it, _sd in sub_t]
         seeds_t = [sd for _it, sd in sub_t]
-        K1_b2, K2_b2, uv1_b2, uv2_b2, px1_b2, px2_b2, vm_b2, ms_t, sd_t = _pack_prep_chunk(
-            items_t, seeds_t, P_b, B_uni, ctx, fp32_only=use_fp32_w1
-        )
+        if w1_gpu_cache is not None:
+            K1_b2, K2_b2, uv1_b2, uv2_b2, px1_b2, px2_b2, vm_b2, ms_t, sd_t = _gather_from_w1_gpu(
+                items_t, seeds_t, P_b
+            )
+        else:
+            K1_b2, K2_b2, uv1_b2, uv2_b2, px1_b2, px2_b2, vm_b2, ms_t, sd_t = _pack_prep_chunk(
+                items_t, seeds_t, P_b, B_uni, ctx, fp32_only=use_fp32_w1
+            )
         ms_j2, sd_j2 = ctx.put_sharded_tuple(((ms_t, jnp.int32), (sd_t, jnp.int32)))
         px1_32_b2 = px1_b2.astype(jnp.float32)
         px2_32_b2 = px2_b2.astype(jnp.float32)
@@ -795,9 +849,14 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
         grp = grp_all[w_start : w_start + P_w3]
         K_grp = len(grp)
         seeds_h = [int(cfg.seed + it["seed_offset"] + 100003) for it in grp]
-        K1_b3, K2_b3, uv1_b3, uv2_b3, px1_b3, px2_b3, vm_b3, ms_h_np, seeds_h_np = _pack_prep_chunk(
-            grp, seeds_h, P_w3, B_uni, ctx
-        )
+        if w1_gpu_cache is not None:
+            K1_b3, K2_b3, uv1_b3, uv2_b3, px1_b3, px2_b3, vm_b3, ms_h_np, seeds_h_np = (
+                _gather_from_w1_gpu(grp, seeds_h, P_w3)
+            )
+        else:
+            K1_b3, K2_b3, uv1_b3, uv2_b3, px1_b3, px2_b3, vm_b3, ms_h_np, seeds_h_np = (
+                _pack_prep_chunk(grp, seeds_h, P_w3, B_uni, ctx)
+            )
         E_np3 = np.stack([it["E_32_np"].astype(ctx.np_dtype, copy=False) for it in grp], axis=0)
         in_np3 = np.stack([it["in_e_np"] for it in grp], axis=0)
         if K_grp < P_w3:
@@ -853,9 +912,14 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
         k_h = len(sub_h)
         items_h = [it for it, _sd in sub_h]
         seeds_h = [sd for _it, sd in sub_h]
-        _K1_bh, _K2_bh, _uv1_bh, _uv2_bh, px1_bh, px2_bh, vm_bh, ms_h, sd_h = _pack_prep_chunk(
-            items_h, seeds_h, P_w3, B_uni, ctx, px_only=True
-        )
+        if w1_gpu_cache is not None:
+            _K1_bh, _K2_bh, _uv1_bh, _uv2_bh, px1_bh, px2_bh, vm_bh, ms_h, sd_h = (
+                _gather_from_w1_gpu(items_h, seeds_h, P_w3, px_only=True)
+            )
+        else:
+            _K1_bh, _K2_bh, _uv1_bh, _uv2_bh, px1_bh, px2_bh, vm_bh, ms_h, sd_h = (
+                _pack_prep_chunk(items_h, seeds_h, P_w3, B_uni, ctx, px_only=True)
+            )
         ms_hj, sd_hj = ctx.put_sharded_tuple(((ms_h, jnp.int32), (sd_h, jnp.int32)))
         H2_b, in2_h_b, cost2_h_b, n_h2_b = _ransac_homography_sampled_batch_gpu(
             px1_bh.astype(jnp.float32), px2_bh.astype(jnp.float32), vm_bh, ms_hj, sd_hj, ctx.thresh_h_32, ctx.stage1_h

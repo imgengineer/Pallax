@@ -20,8 +20,9 @@ from pallax.data.exif import camera_group_key
 from pallax.dense.fusion import FusedPointCloud, fuse_dense_views
 from pallax.dense.meshing import (
     TriangleMesh,
+    _finish_delaunay_from_prep,
+    _prepare_delaunay_triangulation,
     count_meshable_points,
-    delaunay_surface_reconstruction,
     poisson_surface_reconstruction,
 )
 from pallax.dense.mvs import (
@@ -791,6 +792,7 @@ def _stage_dense_and_mesh(
     timings["undistortion"] = time.perf_counter() - t0
 
     def _write_sparse_and_undistorted() -> None:
+        reuse_pts_dir: Optional[Path] = None
         if pending_sparse_recs:
             for m_idx, model_rec in enumerate(pending_sparse_recs):
                 write_reconstruction(
@@ -799,7 +801,15 @@ def _stage_dense_and_mesh(
                     binary=cfg.export_binary,
                     text=cfg.export_text,
                 )
-        write_undistorted_workspace(pinhole_rec, undist_views, dense_dir, max_workers=1)
+            if cfg.export_binary and pinhole_rec.points3D is pending_sparse_recs[0].points3D:
+                reuse_pts_dir = ws_dir / "sparse" / "0"
+        write_undistorted_workspace(
+            pinhole_rec,
+            undist_views,
+            dense_dir,
+            max_workers=1,
+            reuse_points3d_dir=reuse_pts_dir,
+        )
 
     poisson_mesh: Optional[TriangleMesh] = None
     delaunay_mesh: Optional[TriangleMesh] = None
@@ -808,7 +818,7 @@ def _stage_dense_and_mesh(
     # so write_reconstruction does not contend on the GIL with view_selection; the I/O thread then
     # overlaps completely with GIL-free GPU PatchMatch MVS + stereo fusion (~600ms).
     src_views_map, depth_ranges = select_source_views_and_depth_ranges(rec, undist_views, cfg.mvs)
-    with ThreadPoolExecutor(max_workers=1) as io_pool:
+    with ThreadPoolExecutor(max_workers=2) as io_pool:
         pre_io_fut = io_pool.submit(_write_sparse_and_undistorted)
 
         if n_dev > 1 and cfg.mvs.cache_size_gb == 0.0:
@@ -832,6 +842,33 @@ def _stage_dense_and_mesh(
         )
         timings["stereo_fusion"] = time.perf_counter() - t0
 
+        # Launch GIL-free C Qhull Delaunay triangulation on a worker thread immediately after
+        # stereo fusion so it overlaps with dense D2H readback, disk I/O, and GPU Poisson meshing.
+        delaunay_prep_fut = None
+        delaunay_skip_msg: Optional[str] = None
+        if fused_cloud.xyz.shape[0] > 0 and mesher in ("delaunay", "both"):
+            n_valid_delaunay = count_meshable_points(
+                fused_cloud.xyz, method="delaunay", min_count=10
+            )
+            cam_centers = rec.camera_centers()
+            finite_cams = (
+                np.all(np.isfinite(cam_centers), axis=-1)
+                if cam_centers.ndim == 2 and cam_centers.shape[0] > 0
+                else np.zeros((0,), dtype=bool)
+            )
+            if n_valid_delaunay >= 10 and int(finite_cams.sum()) >= 1:
+                delaunay_prep_fut = io_pool.submit(
+                    _prepare_delaunay_triangulation,
+                    fused_cloud.xyz,
+                    cam_centers[finite_cams],
+                    rgb=fused_cloud.rgb,
+                )
+            elif verbose:
+                delaunay_skip_msg = (
+                    f"[Stage 7: Delaunay Mesh] Skipped: {n_valid_delaunay} valid points, "
+                    f"{int(finite_cams.sum())} valid camera centers"
+                )
+
         # Ensure sparse/0 and dense/{images,sparse,stereo} directories & files are flushed before writing dense maps.
         pre_io_fut.result()
 
@@ -851,6 +888,7 @@ def _stage_dense_and_mesh(
 
         io_fut = io_pool.submit(_write_dense_artifacts)
         io_joined = False
+        delaunay_joined = delaunay_prep_fut is None
         try:
             if fused_cloud.xyz.shape[0] > 0 and mesher in ("poisson", "both"):
                 n_valid_poisson = count_meshable_points(
@@ -875,40 +913,29 @@ def _stage_dense_and_mesh(
                     print(
                         f"[Stage 7: Poisson Mesh] Skipped: only {n_valid_poisson} valid oriented points (< 10)"
                     )
-            # Join background disk writes before CPU-heavy Delaunay tetrahedralization to avoid vCPU contention.
+
+            if delaunay_prep_fut is not None:
+                t0 = time.perf_counter()
+                delaunay_prep = delaunay_prep_fut.result()
+                delaunay_joined = True
+                delaunay_mesh = _finish_delaunay_from_prep(
+                    delaunay_prep,
+                    out_ply=dense_dir / "meshed-delaunay.ply",
+                )
+                timings["delaunay_meshing"] = time.perf_counter() - t0
+                if verbose:
+                    print(
+                        f"[Stage 7: Delaunay Mesh] V={delaunay_mesh.vertices.shape[0]:,}, "
+                        f"F={delaunay_mesh.faces.shape[0]:,} in {timings['delaunay_meshing']:.2f}s"
+                    )
+            elif delaunay_skip_msg is not None:
+                print(delaunay_skip_msg)
+
             io_fut.result()
             io_joined = True
-
-            if fused_cloud.xyz.shape[0] > 0 and mesher in ("delaunay", "both"):
-                n_valid_delaunay = count_meshable_points(
-                    fused_cloud.xyz, method="delaunay", min_count=10
-                )
-                cam_centers = rec.camera_centers()
-                finite_cams = (
-                    np.all(np.isfinite(cam_centers), axis=-1)
-                    if cam_centers.ndim == 2 and cam_centers.shape[0] > 0
-                    else np.zeros((0,), dtype=bool)
-                )
-                if n_valid_delaunay >= 10 and int(finite_cams.sum()) >= 1:
-                    t0 = time.perf_counter()
-                    delaunay_mesh = delaunay_surface_reconstruction(
-                        fused_cloud.xyz,
-                        cam_centers[finite_cams],
-                        rgb=fused_cloud.rgb,
-                        out_ply=dense_dir / "meshed-delaunay.ply",
-                    )
-                    timings["delaunay_meshing"] = time.perf_counter() - t0
-                    if verbose:
-                        print(
-                            f"[Stage 7: Delaunay Mesh] V={delaunay_mesh.vertices.shape[0]:,}, "
-                            f"F={delaunay_mesh.faces.shape[0]:,} in {timings['delaunay_meshing']:.2f}s"
-                        )
-                elif verbose:
-                    print(
-                        f"[Stage 7: Delaunay Mesh] Skipped: {n_valid_delaunay} valid points, "
-                        f"{int(finite_cams.sum())} valid camera centers"
-                    )
         finally:
+            if not delaunay_joined and delaunay_prep_fut is not None:
+                delaunay_prep_fut.result()
             if not io_joined:
                 io_fut.result()
 

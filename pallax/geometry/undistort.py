@@ -657,8 +657,11 @@ def write_undistorted_workspace(
     output_dir: str | Path,
     *,
     max_workers: Optional[int] = None,
+    reuse_points3d_dir: Optional[str | Path] = None,
 ) -> None:
     """Write undistorted images, COLMAP PINHOLE sparse model, and stereo configs (pure CPU/disk I/O)."""
+    import shutil
+
     out_p = Path(output_dir)
     imgs_dir = out_p / "images"
     sparse_dir = out_p / "sparse"
@@ -705,7 +708,25 @@ def write_undistorted_workspace(
         pm_cfg_lines.extend([v.name, "__auto__, 20"])
         fusion_lines.append(v.name)
 
-    write_reconstruction(pinhole_rec, sparse_dir, binary=True, text=False)
+    reuse_p = Path(reuse_points3d_dir) if reuse_points3d_dir is not None else None
+    src_pts_bin = reuse_p / "points3D.bin" if reuse_p is not None else None
+    if src_pts_bin is not None and src_pts_bin.is_file():
+        from pallax.io.colmap import write_cameras_binary, write_images_binary
+
+        sparse_dir.mkdir(parents=True, exist_ok=True)
+        write_cameras_binary(pinhole_rec.cameras, sparse_dir / "cameras.bin")
+        write_images_binary(pinhole_rec.images, sparse_dir / "images.bin")
+        shutil.copyfile(src_pts_bin, sparse_dir / "points3D.bin")
+        src_pts_ply = reuse_p / "points3D.ply"
+        if pinhole_rec.points3D and src_pts_ply.is_file():
+            shutil.copyfile(src_pts_ply, sparse_dir / "points3D.ply")
+        elif pinhole_rec.points3D:
+            from pallax.io.colmap import write_ply
+
+            xyz, rgb = pinhole_rec.points3d_arrays()
+            write_ply(sparse_dir / "points3D.ply", xyz, rgb=rgb)
+    else:
+        write_reconstruction(pinhole_rec, sparse_dir, binary=True, text=False)
     (stereo_dir / "patch-match.cfg").write_text("\n".join(pm_cfg_lines) + "\n", encoding="utf-8")
     (stereo_dir / "fusion.cfg").write_text("\n".join(fusion_lines) + "\n", encoding="utf-8")
 

@@ -71,44 +71,65 @@ class SceneGraph:
     ) -> None:
         self.pairs: Dict[Tuple[int, int], TwoViewGeometry] = {}
         self.neighbors: Dict[int, Set[int]] = defaultdict(set)
-        # corrs[img_i][kp_i] -> List[(img_j, kp_j)]
-        self.corrs: Dict[int, Dict[int, List[Tuple[int, int]]]] = defaultdict(
-            lambda: defaultdict(list)
-        )
+        self._num_corrs: Dict[int, int] = defaultdict(int)
+        # Lazy corrs[img_i][kp_i] -> List[(img_j, kp_j)]; hot paths use _get_edge_flat / num_correspondences
+        self._corrs: Optional[Dict[int, Dict[int, List[Tuple[int, int]]]]] = None
 
-        by_img: Dict[int, List[Tuple[int, np.ndarray, np.ndarray]]] = defaultdict(list)
         for (i, j), tvg in two_view_geoms.items():
             self.pairs[i, j] = tvg
             self.neighbors[i].add(j)
             self.neighbors[j].add(i)
-            m = tvg.inlier_matches
-            if m.shape[0] > 0:
-                by_img[i].append((j, m[:, 0], m[:, 1]))
-                by_img[j].append((i, m[:, 1], m[:, 0]))
+            n_m = int(tvg.inlier_matches.shape[0])
+            if n_m > 0:
+                self._num_corrs[i] += n_m
+                self._num_corrs[j] += n_m
 
-        for img_id, parts in by_img.items():
-            k_self = np.concatenate([p[1] for p in parts])
-            k_nb = np.concatenate([p[2] for p in parts])
-            img_nb = np.concatenate(
-                [np.full(p[1].shape[0], p[0], dtype=np.int32) for p in parts]
+    def num_correspondences(self, img_id: int) -> int:
+        """Return total verified two-view inlier correspondences incident to ``img_id``."""
+        return self._num_corrs.get(img_id, 0)
+
+    @property
+    def corrs(self) -> Dict[int, Dict[int, List[Tuple[int, int]]]]:
+        """Lazily materialized per-keypoint correspondence adjacency ``corrs[img_i][kp_i]``."""
+        if self._corrs is None:
+            corrs_map: Dict[int, Dict[int, List[Tuple[int, int]]]] = defaultdict(
+                lambda: defaultdict(list)
             )
-            order = np.argsort(k_self, kind="stable")
-            ks_s = k_self[order]
-            split_idx = np.nonzero(ks_s[1:] != ks_s[:-1])[0] + 1
-            starts = np.empty(split_idx.size + 1, dtype=np.intp)
-            starts[0] = 0
-            starts[1:] = split_idx
-            ends = np.empty(split_idx.size + 1, dtype=np.intp)
-            ends[:-1] = split_idx
-            ends[-1] = ks_s.size
-            pairs_flat = list(zip(img_nb[order].tolist(), k_nb[order].tolist()))
-            self.corrs[img_id] = defaultdict(
-                list,
-                zip(
-                    ks_s[starts].tolist(),
-                    (pairs_flat[s:e] for s, e in zip(starts.tolist(), ends.tolist())),
-                ),
-            )
+            by_img: Dict[int, List[Tuple[int, np.ndarray, np.ndarray]]] = defaultdict(list)
+            for (i, j), tvg in self.pairs.items():
+                m = tvg.inlier_matches
+                if m.shape[0] > 0:
+                    by_img[i].append((j, m[:, 0], m[:, 1]))
+                    by_img[j].append((i, m[:, 1], m[:, 0]))
+            for img_id, parts in by_img.items():
+                k_self = np.concatenate([p[1] for p in parts])
+                k_nb = np.concatenate([p[2] for p in parts])
+                img_nb = np.concatenate(
+                    [np.full(p[1].shape[0], p[0], dtype=np.int32) for p in parts]
+                )
+                order = np.argsort(k_self, kind="stable")
+                ks_s = k_self[order]
+                split_idx = np.nonzero(ks_s[1:] != ks_s[:-1])[0] + 1
+                starts = np.empty(split_idx.size + 1, dtype=np.intp)
+                starts[0] = 0
+                starts[1:] = split_idx
+                ends = np.empty(split_idx.size + 1, dtype=np.intp)
+                ends[:-1] = split_idx
+                ends[-1] = ks_s.size
+                pairs_flat = list(zip(img_nb[order].tolist(), k_nb[order].tolist()))
+                corrs_map[img_id] = defaultdict(
+                    list,
+                    zip(
+                        ks_s[starts].tolist(),
+                        (pairs_flat[s:e] for s, e in zip(starts.tolist(), ends.tolist())),
+                    ),
+                )
+            self._corrs = corrs_map
+        return self._corrs
+
+    @corrs.setter
+    def corrs(self, value: Dict[int, Dict[int, List[Tuple[int, int]]]]) -> None:
+        self._corrs = value
 
     def get_pair(self, i: int, j: int) -> Tuple[Optional[TwoViewGeometry], bool]:
         """Return ``(tvg, flipped)`` where ``flipped=True`` if stored as ``(j, i)``."""

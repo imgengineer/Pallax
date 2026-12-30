@@ -89,9 +89,18 @@ class _TrackOperationsMixin:
         self, img_ids: List[int], obs_img_arr: np.ndarray, obs_kp_arr: np.ndarray
     ) -> np.ndarray:
         """Gather in observation order with one indexed read across all images."""
-        offsets = np.array([self._kp_offsets[i] for i in img_ids], dtype=np.intp)
-        sizes = np.array([len(self._kpts_f64[i]) for i in img_ids], dtype=np.intp)
-        if np.any(obs_kp_arr < 0) or np.any(obs_kp_arr >= sizes[obs_img_arr]):
+        if obs_kp_arr.size == 0:
+            return np.zeros((0, 2), dtype=np.float64)
+        offsets = np.fromiter(
+            (self._kp_offsets[i] for i in img_ids), dtype=np.intp, count=len(img_ids)
+        )
+        sizes = np.fromiter(
+            (len(self._kpts_f64[i]) for i in img_ids), dtype=np.int32, count=len(img_ids)
+        )
+        min_kp = int(obs_kp_arr.min())
+        if min_kp < 0:
+            raise IndexError("Observation keypoint index outside its image")
+        if int(obs_kp_arr.max()) >= int(sizes.min()) and np.any(obs_kp_arr >= sizes[obs_img_arr]):
             raise IndexError("Observation keypoint index outside its image")
         return self._all_xy[offsets[obs_img_arr] + obs_kp_arr]
 
@@ -296,21 +305,53 @@ class _TrackOperationsMixin:
         if n_c:
             ok_mask_c = ok_all[cursor : cursor + n_c]
             if np.any(ok_mask_c):
-                kp_to_pt3d = self.kp_to_pt3d
-                pts3d_xyz = self.pts3d_xyz
-                added_by_img: Dict[int, List[int]] = defaultdict(list)
-                for pid, im_pos, kp in zip(
-                    c_pids[ok_mask_c].tolist(),
-                    oi_c[ok_mask_c].tolist(),
-                    ok_c[ok_mask_c].tolist(),
-                ):
-                    im = img_ids[im_pos]
-                    if kp_to_pt3d[im][kp] == -1 and pid in pts3d_xyz:
-                        if self._add_observation(pid, im, kp, update_vis=False):
+                c_pids_ok = c_pids[ok_mask_c]
+                oi_ok = oi_c[ok_mask_c]
+                ok_ok = ok_c[ok_mask_c]
+                offsets = np.fromiter(
+                    (self._kp_offsets[i] for i in img_ids), dtype=np.intp, count=len(img_ids)
+                )
+                g_ok = offsets[oi_ok] + ok_ok
+                all_kp2p = self._all_kp_to_pt3d
+                free_c = all_kp2p[g_ok] == -1
+                if np.any(free_c):
+                    c_pids_f = c_pids_ok[free_c]
+                    oi_f = oi_ok[free_c]
+                    ok_f = ok_ok[free_c]
+                    g_f = g_ok[free_c]
+                    pts3d_tracks = self.pts3d_tracks
+                    tlen = self._pts3d_track_len
+                    need_vis = bool(self._unreg_kp_vis_cnt)
+                    added_by_img: Dict[int, List[int]] = defaultdict(list)
+                    seen_g: Set[int] = set()
+                    seen_add = seen_g.add
+                    acc_g: List[int] = []
+                    acc_pids: List[int] = []
+                    for pid, im_pos, kp, g_idx in zip(
+                        c_pids_f.tolist(), oi_f.tolist(), ok_f.tolist(), g_f.tolist()
+                    ):
+                        if g_idx in seen_g:
+                            continue
+                        track = pts3d_tracks.get(pid)
+                        if track is None:
+                            continue
+                        im = img_ids[im_pos]
+                        if im in track:
+                            continue
+                        seen_add(g_idx)
+                        track[im] = kp
+                        tlen[pid] = len(track)
+                        acc_g.append(g_idx)
+                        acc_pids.append(pid)
+                        if need_vis:
                             added_by_img[im].append(kp)
-                            n_completed += 1
-                if added_by_img:
-                    self._on_obs_added_batch(added_by_img)
+                    if acc_g:
+                        all_kp2p[np.asarray(acc_g, dtype=np.intp)] = np.asarray(
+                            acc_pids, dtype=np.int64
+                        )
+                        n_completed = len(acc_g)
+                        if added_by_img:
+                            self._on_obs_added_batch(added_by_img)
             cursor += n_c
 
         if n_m:

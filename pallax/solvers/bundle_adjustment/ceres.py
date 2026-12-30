@@ -202,12 +202,73 @@ def _run_ba_lm_gpu(
         else:
             obs_pose_idx = obs_img
             wJ_pose = J_pose * w_s[:, None, None]
-        U_pose_blocks = jnp.zeros((N_pose, 6, 6), dtype=acc_dtype).at[obs_pose_idx].add(
-            jnp.einsum("mri,mrj->mij", wJ_pose, J_pose).astype(acc_dtype)
-        )
-        g_pose = jnp.zeros((N_pose, 6), dtype=acc_dtype).at[obs_pose_idx].add(
-            jnp.einsum("mri,mr->mi", wJ_pose, r_s).astype(acc_dtype)
-        )
+
+        if has_intr and compact_intr:
+            # Project (M, 2, 17) -> compact (M, 2, D_intr) directly (up to 17x less scatter!)
+            J_intr = jnp.einsum("mru,ku->mrk", J_u, sb_s) * obs_intr_match_s[:, None, :]
+            wJ_intr = J_intr * w_s[:, None, None]
+            # Fused elementwise FP64 reduction avoids cuBLASLt 64x64 split-K FP64 GEMM tile waste
+            # (~140x faster on Turing/Ada 1/32-rate FP64 GPUs for D_intr <= 17).
+            U_ii = jnp.sum(
+                wJ_intr[:, :, :, None].astype(acc_dtype) * J_intr[:, :, None, :].astype(acc_dtype),
+                axis=(0, 1),
+            )
+            g_intr = jnp.sum(
+                wJ_intr.astype(acc_dtype) * r_s[:, :, None].astype(acc_dtype),
+                axis=(0, 1),
+            )
+            U_intr_diag = jnp.diagonal(U_ii)
+        elif has_intr:
+            wJ_u = J_u * w_s[:, None, None]
+            U_cam = jnp.zeros((n_cam, UNIFIED_DIM, UNIFIED_DIM), dtype=acc_dtype).at[obs_cam].add(
+                jnp.einsum("mri,mrj->mij", wJ_u, J_u).astype(acc_dtype)
+            )
+            g_cam = jnp.zeros((n_cam, UNIFIED_DIM), dtype=acc_dtype).at[obs_cam].add(
+                jnp.einsum("mri,mr->mi", wJ_u, r_s).astype(acc_dtype)
+            )
+            sb_acc = sb.astype(acc_dtype)
+            g_intr = jnp.einsum("ki,ki->k", sb_acc, g_cam[intr_cam_idx])
+            U_intr_diag = jnp.einsum("ki,kij,kj->k", sb_acc, U_cam[intr_cam_idx], sb_acc)
+        else:
+            g_intr = jnp.zeros((0,), dtype=acc_dtype)
+            U_intr_diag = jnp.zeros((0,), dtype=acc_dtype)
+
+        # Fuse 21 unique upper-triangular entries of symmetric 6x6 U_pose_blocks + 6 entries of g_pose
+        # (+ 6*D_intr entries of compact U_pi under Cholesky) into ONE striped FP64 scatter, cutting
+        # L2 atomic contention 32x-128x when M observations collide onto small N_pose (~3.2x faster).
+        fuse_upi = bool(use_cholesky and has_intr and compact_intr and D_intr <= 8)
+        u_cols = []
+        for ii in range(6):
+            wi0, wi1 = wJ_pose[:, 0, ii], wJ_pose[:, 1, ii]
+            for jj in range(ii, 6):
+                u_cols.append(wi0 * J_pose[:, 0, jj] + wi1 * J_pose[:, 1, jj])
+        for ii in range(6):
+            u_cols.append(wJ_pose[:, 0, ii] * r_s[:, 0] + wJ_pose[:, 1, ii] * r_s[:, 1])
+        if fuse_upi:
+            for ii in range(6):
+                wi0, wi1 = wJ_pose[:, 0, ii], wJ_pose[:, 1, ii]
+                for kk in range(D_intr):
+                    u_cols.append(wi0 * J_intr[:, 0, kk] + wi1 * J_intr[:, 1, kk])
+        pose_pack = jnp.stack(u_cols, axis=-1).astype(acc_dtype)
+        M_obs = obs_img.shape[0]
+        n_stripes = 128 if (M_obs >= 1024 and N_pose <= 32) else (32 if (M_obs >= 1024 and N_pose <= 128) else 1)
+        if n_stripes > 1:
+            stripe_idx = jnp.arange(M_obs, dtype=jnp.int32) & jnp.int32(n_stripes - 1)
+            pose_tot = jnp.sum(
+                jnp.zeros((n_stripes, N_pose, pose_pack.shape[-1]), dtype=acc_dtype)
+                .at[stripe_idx, obs_pose_idx]
+                .add(pose_pack),
+                axis=0,
+            )
+        else:
+            pose_tot = (
+                jnp.zeros((N_pose, pose_pack.shape[-1]), dtype=acc_dtype)
+                .at[obs_pose_idx]
+                .add(pose_pack)
+            )
+        U_pose_blocks = _unpack_sym_6x6(pose_tot[:, :21])
+        g_pose = pose_tot[:, 21:27]
+        U_pi_fused = pose_tot[:, 27:].reshape(D_pose, D_intr) if fuse_upi else None
 
         # Exact analytical pose-prior Jacobian & Hessian contribution (3x6 per active image)
         r_prior, J_prior = _analytical_prior_residual_and_jac(
@@ -220,37 +281,6 @@ def _run_ba_lm_gpu(
         g_prior = jnp.sum(J_prior * r_prior[:, :, None], axis=1).astype(acc_dtype)
         U_pose_blocks = U_pose_blocks + H_prior
         g_pose = g_pose + g_prior
-
-        if has_intr:
-            if compact_intr:
-                # Project (M, 2, 17) -> compact (M, 2, D_intr) directly (up to 17x less scatter!)
-                J_intr = jnp.einsum("mru,ku->mrk", J_u, sb_s) * obs_intr_match_s[:, None, :]
-                wJ_intr = J_intr * w_s[:, None, None]
-                # Fused elementwise FP64 reduction avoids cuBLASLt 64x64 split-K FP64 GEMM tile waste
-                # (~140x faster on Turing/Ada 1/32-rate FP64 GPUs for D_intr <= 17).
-                U_ii = jnp.sum(
-                    wJ_intr[:, :, :, None].astype(acc_dtype) * J_intr[:, :, None, :].astype(acc_dtype),
-                    axis=(0, 1),
-                )
-                g_intr = jnp.sum(
-                    wJ_intr.astype(acc_dtype) * r_s[:, :, None].astype(acc_dtype),
-                    axis=(0, 1),
-                )
-                U_intr_diag = jnp.diagonal(U_ii)
-            else:
-                wJ_u = J_u * w_s[:, None, None]
-                U_cam = jnp.zeros((n_cam, UNIFIED_DIM, UNIFIED_DIM), dtype=acc_dtype).at[obs_cam].add(
-                    jnp.einsum("mri,mrj->mij", wJ_u, J_u).astype(acc_dtype)
-                )
-                g_cam = jnp.zeros((n_cam, UNIFIED_DIM), dtype=acc_dtype).at[obs_cam].add(
-                    jnp.einsum("mri,mr->mi", wJ_u, r_s).astype(acc_dtype)
-                )
-                sb_acc = sb.astype(acc_dtype)
-                g_intr = jnp.einsum("ki,ki->k", sb_acc, g_cam[intr_cam_idx])
-                U_intr_diag = jnp.einsum("ki,kij,kj->k", sb_acc, U_cam[intr_cam_idx], sb_acc)
-        else:
-            g_intr = jnp.zeros((0,), dtype=acc_dtype)
-            U_intr_diag = jnp.zeros((0,), dtype=acc_dtype)
 
         wJ_pt = J_pt * w_s[:, None, None]
         # Scatter only the 6 unique upper-triangular entries of symmetric 3x3 V_blocks (33% less atomic traffic)
@@ -283,12 +313,15 @@ def _run_ba_lm_gpu(
             U_pp = jnp.einsum("ij,ikl->ikjl", eye_pose_acc, U_pose_blocks).reshape(D_pose, D_pose)
             if has_intr:
                 if compact_intr:
-                    U_pi = (
-                        jnp.zeros((N_pose, 6, D_intr), dtype=acc_dtype)
-                        .at[obs_pose_idx]
-                        .add(jnp.einsum("mri,mrk->mik", wJ_pose, J_intr).astype(acc_dtype))
-                        .reshape(D_pose, D_intr)
-                    )
+                    if U_pi_fused is not None:
+                        U_pi = U_pi_fused
+                    else:
+                        U_pi = (
+                            jnp.zeros((N_pose, 6, D_intr), dtype=acc_dtype)
+                            .at[obs_pose_idx]
+                            .add(jnp.einsum("mri,mrk->mik", wJ_pose, J_intr).astype(acc_dtype))
+                            .reshape(D_pose, D_intr)
+                        )
                 else:
                     sb_acc = sb.astype(acc_dtype)
                     U_ii = jnp.einsum("ki,kij,lj->kl", sb_acc, U_cam[intr_cam_idx], sb_acc) * same_cam_acc
