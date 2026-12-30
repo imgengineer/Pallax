@@ -1,0 +1,69 @@
+cff-version: 1.2.0
+message: "If you use Pallax in your research or software, please cite it using this metadata."
+title: "Pallax: Flax NNX & JAX-CUDA 3D Reconstruction Engine"
+type: software
+version: "0.1.0"
+date-released: "2026-12-30"
+license: Apache-2.0
+repository-code: "https://github.com/imgengineer/Pallax"
+url: "https://github.com/imgengineer/Pallax"
+abstract: >-
+  Pallax is an open-source 3D reconstruction engine built natively in JAX, Flax
+  NNX, and Pallas Mosaic GPU. It provides pure functional in-memory APIs, a
+  schema-driven CLI, classical and neural vision frontends (SIFT, ALIKED,
+  SuperPoint, LightGlue, DINOv2/DINOv3, RoMa v2), all 12 COLMAP camera models,
+  Incremental / GLOMAP Global / Hierarchical Structure-from-Motion, Ceres and
+  CASPAR GPU Bundle Adjustment, PatchMatch Multi-View Stereo, and Screened
+  Poisson / Delaunay surface meshing with full COLMAP 4.2.1 interoperability.
+authors:
+  - name: "Pallax contributors"
+    alias: "ImgEngineer"
+    email: "214266631+imgengineer@users.noreply.github.com"
+    website: "https://github.com/imgengineer/Pallax"
+keywords:
+  - 3d-reconstruction
+  - structure-from-motion
+  - glomap
+  - multi-view-stereo
+  - bundle-adjustment
+  - colmap
+  - jax
+  - flax
+  - pallas
+  - photogrammetry
+references:
+  - type: conference-paper
+    title: "Structure-from-Motion Revisited"
+    authors:
+      - family-names: "Schönberger"
+        given-names: "Johannes Lutz"
+      - family-names: "Frahm"
+        given-names: "Jan-Michael"
+    collection-title: "Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition (CVPR)"
+    year: 2016
+  - type: conference-paper
+    title: "Pixelwise View Selection for Unstructured Multi-View Stereo"
+    authors:
+      - family-names: "Schönberger"
+        given-names: "Johannes Lutz"
+      - family-names: "Zheng"
+        given-names: "Enliang"
+      - family-names: "Pollefeys"
+        given-names: "Marc"
+      - family-names: "Frahm"
+        given-names: "Jan-Michael"
+    collection-title: "European Conference on Computer Vision (ECCV)"
+    year: 2016
+  - type: conference-paper
+    title: "Global Structure-from-Motion Revisited"
+    authors:
+      - family-names: "Pan"
+        given-names: "Linfei"
+      - family-names: "Barath"
+        given-names: "Daniel"
+      - family-names: "Pollefeys"
+        given-names: "Marc"
+      - family-names: "Schönberger"
+        given-names: "Johannes Lutz"
+    collection-title: "European Conference on Computer Vision (ECCV)"
+    year: 2024
