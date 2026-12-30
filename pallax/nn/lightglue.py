@@ -15,6 +15,10 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from pallax._jax_compat import ensure_flax_jax_compat
+
+ensure_flax_jax_compat()
+
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -477,7 +481,9 @@ class LightGlue(nnx.Module):
         if self.in_proj is not None:
             descs = self.in_proj(descs)
 
-        proj = jnp.matmul(kpts.astype(jnp.float32), self.pos_w[...])
+        proj = jnp.matmul(
+            kpts.astype(jnp.float32), self.pos_w[...], precision=jax.lax.Precision.HIGHEST
+        )
         emb = jnp.repeat(proj, 2, axis=-1)
         cos = jnp.cos(emb)[:, :, None, :]
         sin = jnp.sin(emb)[:, :, None, :]

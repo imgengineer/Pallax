@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
+from pallax._jax_compat import ensure_flax_jax_compat
+
+ensure_flax_jax_compat()
+
 from flax import nnx
 import jax
 import jax.numpy as jnp

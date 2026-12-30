@@ -14,6 +14,10 @@ from functools import partial
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Protocol, Sequence, Tuple, TypeVar, runtime_checkable
 import weakref
 
+from pallax._jax_compat import ensure_flax_jax_compat
+
+ensure_flax_jax_compat()
+
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -483,7 +487,9 @@ def tc_matmul(a: jnp.ndarray, b: jnp.ndarray, use_fp16_tc: bool) -> jnp.ndarray:
         a_h = a if a.dtype == jnp.float16 else a.astype(jnp.float16)
         b_h = b if b.dtype == jnp.float16 else b.astype(jnp.float16)
         return jnp.matmul(a_h, b_h, preferred_element_type=jnp.float32)
-    return jnp.matmul(a.astype(jnp.float32), b.astype(jnp.float32))
+    return jnp.matmul(
+        a.astype(jnp.float32), b.astype(jnp.float32), precision=jax.lax.Precision.HIGHEST
+    )
 
 
 def fold_bn_conv(
@@ -559,6 +565,7 @@ def conv2d_nhwc(
             padding=padding,
             feature_group_count=groups,
             dimension_numbers=("NHWC", "HWIO", "NHWC"),
+            precision=jax.lax.Precision.HIGHEST,
         )
     if b is not None:
         y = y + b.astype(jnp.float32)[None, None, None, :]

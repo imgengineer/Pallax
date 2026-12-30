@@ -337,12 +337,23 @@ def fused_dot_product_attention(
     )
     impl = "cudnn" if can_cudnn else "xla"
     b_arg = bias.astype(dt) if bias is not None else None
-    out = jax.nn.dot_product_attention(
-        q.astype(dt),
-        k.astype(dt),
-        v.astype(dt),
-        bias=b_arg,
-        mask=mask,
-        implementation=impl,
-    )
+    if dt == jnp.float32:
+        with jax.default_matmul_precision("highest"):
+            out = jax.nn.dot_product_attention(
+                q.astype(dt),
+                k.astype(dt),
+                v.astype(dt),
+                bias=b_arg,
+                mask=mask,
+                implementation=impl,
+            )
+    else:
+        out = jax.nn.dot_product_attention(
+            q.astype(dt),
+            k.astype(dt),
+            v.astype(dt),
+            bias=b_arg,
+            mask=mask,
+            implementation=impl,
+        )
     return out.astype(jnp.float32)

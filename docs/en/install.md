@@ -9,8 +9,8 @@
 ## Requirements
 
 - **Python**: `>=3.12`
-- **Core dependencies** (see [`pyproject.toml`](../../pyproject.toml)): `jax>=0.11.0,<0.12.2`, `flax>=0.12.0`, `flatbuffers>=25.0`, `grain>=0.2.19`, `opencv-python-headless>=4.10`, `numpy>=2.0`, `scipy>=1.14`, `pillow>=11.0`
-- **NVIDIA GPU (optional)**: CUDA 13 (`jax[cuda13]>=0.11.0,<0.12.2`) or CUDA 12 (`jax[cuda12]>=0.11.0,<0.12.2`)
+- **Core dependencies** (see [`pyproject.toml`](../../pyproject.toml)): `jax>=0.11.0`, `flax>=0.12.0`, `flatbuffers>=25.0`, `grain>=0.2.19`, `opencv-python-headless>=4.10`, `numpy>=2.0`, `scipy>=1.14`, `pillow>=11.0`
+- **NVIDIA GPU (optional)**: CUDA 13 (`jax[cuda13]>=0.11.0`) or CUDA 12 (`jax[cuda12]>=0.11.0`)
 - **Development & testing**: `pytest>=8.0`, `optax>=0.2.0`, `ruff>=0.8`
 
 ---

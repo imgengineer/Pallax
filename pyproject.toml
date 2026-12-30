@@ -39,8 +39,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Image Recognition",
 ]
 dependencies = [
-    # flax 0.12.12 cannot be imported under jax 0.12.2 (removed jax._src.tree_util._registry).
-    "jax>=0.11.0,<0.12.2",
+    "jax>=0.11.0",
     "flax>=0.12.0",
     "flatbuffers>=25.0",
     "grain>=0.2.19",
@@ -59,8 +58,8 @@ Changelog = "https://github.com/imgengineer/Pallax/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "optax>=0.2.0", "ruff>=0.8"]
-cuda12 = ["jax[cuda12]>=0.11.0,<0.12.2"]
-cuda13 = ["jax[cuda13]>=0.11.0,<0.12.2"]
+cuda12 = ["jax[cuda12]>=0.11.0"]
+cuda13 = ["jax[cuda13]>=0.11.0"]
 
 [project.scripts]
 pallax = "pallax.cli:main"

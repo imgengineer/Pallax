@@ -212,7 +212,7 @@ def test_mosaic_gpu_ransac_matching_pnp_exact_and_vmap():
         d1_j, d2_j = jnp.asarray(d1_np), jnp.asarray(d2_np)
 
         def _xla_match_ref(a, b, va, vb, cc):
-            sim = jnp.matmul(a, b.T)
+            sim = jnp.matmul(a, b.T, precision=jax.lax.Precision.HIGHEST)
             sim_m = jnp.where(va[:, None] & vb[None, :], sim, -2.0)
             t2v, t2i = jax.lax.top_k(sim_m, k=2)
             nn21 = jnp.argmax(sim_m, axis=0) if cc else None

@@ -39,7 +39,7 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
-      - run: python -m pip install '.[dev]' 'jax>=0.12.1,<0.12.2'
+      - run: python -m pip install '.[dev]' 'jax>=0.12.2'
       - name: Run pytest shard ${{ matrix.shard }}
         run: |
           python - <<'PY'

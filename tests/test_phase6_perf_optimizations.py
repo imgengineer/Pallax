@@ -28,8 +28,11 @@ def test_fused_dot_product_attention_parity() -> None:
     # Unmasked FP32 parity
     out_fused = np.asarray(fused_dot_product_attention(q, k, v, use_fp16=False))
     qt, kt, vt = jnp.transpose(q, (0, 2, 1, 3)), jnp.transpose(k, (0, 2, 1, 3)), jnp.transpose(v, (0, 2, 1, 3))
-    logits = jnp.matmul(qt, jnp.swapaxes(kt, -1, -2)) * jnp.float32(1.0 / np.sqrt(32.0))
-    out_ref = np.asarray(jnp.transpose(jnp.matmul(jax.nn.softmax(logits, axis=-1), vt), (0, 2, 1, 3)))
+    hi = jax.lax.Precision.HIGHEST
+    logits = jnp.matmul(qt, jnp.swapaxes(kt, -1, -2), precision=hi) * jnp.float32(1.0 / np.sqrt(32.0))
+    out_ref = np.asarray(
+        jnp.transpose(jnp.matmul(jax.nn.softmax(logits, axis=-1), vt, precision=hi), (0, 2, 1, 3))
+    )
     assert np.max(np.abs(out_fused - out_ref)) < 1e-5
 
     # Masked FP32 parity (boolean key-padding mask)
@@ -39,7 +42,9 @@ def test_fused_dot_product_attention_parity() -> None:
     mask_j = jnp.asarray(mask_np)
     out_fused_m = np.asarray(fused_dot_product_attention(q, k, v, mask=mask_j, use_fp16=False))
     bias = jnp.where(mask_j, jnp.float32(0.0), jnp.float32(-1e9))
-    out_ref_m = np.asarray(jnp.transpose(jnp.matmul(jax.nn.softmax(logits + bias, axis=-1), vt), (0, 2, 1, 3)))
+    out_ref_m = np.asarray(
+        jnp.transpose(jnp.matmul(jax.nn.softmax(logits + bias, axis=-1), vt, precision=hi), (0, 2, 1, 3))
+    )
     assert np.max(np.abs(out_fused_m - out_ref_m)) < 1e-5
 
 

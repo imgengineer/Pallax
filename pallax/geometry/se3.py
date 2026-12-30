@@ -308,12 +308,15 @@ def sampson_error_sq(F: jnp.ndarray, x1: jnp.ndarray, x2: jnp.ndarray) -> jnp.nd
     f_ok = jnp.all(jnp.isfinite(F)) & (f_max > jnp.asarray(1e-30, dtype=F.dtype))
     F_s = jnp.where(f_ok, F / jnp.where(f_ok, f_max, jnp.asarray(1.0, dtype=F.dtype)), jnp.zeros_like(F))
 
-    x1_h = to_homogeneous(x1)
-    x2_h = to_homogeneous(x2)
-    Fx1 = x1_h @ F_s.T  # (N, 3)
-    Ftx2 = x2_h @ F_s  # (N, 3)
-    num = jnp.sum(x2_h * Fx1, axis=-1)
-    denom = Fx1[:, 0] ** 2 + Fx1[:, 1] ** 2 + Ftx2[:, 0] ** 2 + Ftx2[:, 1] ** 2
+    x1_0, x1_1 = x1[:, 0], x1[:, 1]
+    x2_0, x2_1 = x2[:, 0], x2[:, 1]
+    fx0 = F_s[0, 0] * x1_0 + F_s[0, 1] * x1_1 + F_s[0, 2]
+    fx1 = F_s[1, 0] * x1_0 + F_s[1, 1] * x1_1 + F_s[1, 2]
+    fx2 = F_s[2, 0] * x1_0 + F_s[2, 1] * x1_1 + F_s[2, 2]
+    ft0 = F_s[0, 0] * x2_0 + F_s[1, 0] * x2_1 + F_s[2, 0]
+    ft1 = F_s[0, 1] * x2_0 + F_s[1, 1] * x2_1 + F_s[2, 1]
+    num = x2_0 * fx0 + x2_1 * fx1 + fx2
+    denom = fx0 * fx0 + fx1 * fx1 + ft0 * ft0 + ft1 * ft1
     err = (num * num) / jnp.maximum(denom, jnp.asarray(1e-24, dtype=x1.dtype))
     return jnp.where(f_ok & jnp.isfinite(err), err, jnp.asarray(1e12, dtype=x1.dtype))
 
@@ -321,25 +324,26 @@ def sampson_error_sq(F: jnp.ndarray, x1: jnp.ndarray, x2: jnp.ndarray) -> jnp.nd
 @jax.jit
 def symmetric_transfer_error_sq(H: jnp.ndarray, x1: jnp.ndarray, x2: jnp.ndarray) -> jnp.ndarray:
     """Symmetric squared transfer error for Homography ``H`` (``x2 ~ H x1``)."""
-    x1_h = to_homogeneous(x1)
-    x2_h = to_homogeneous(x2)
+    x1_0, x1_1 = x1[:, 0], x1[:, 1]
+    x2_0, x2_1 = x2[:, 0], x2[:, 1]
+    eps = jnp.asarray(1e-9, dtype=x1.dtype)
 
-    Hx1 = x1_h @ H.T
-    Hx1_xy = Hx1[:, :2] / jnp.where(
-        jnp.abs(Hx1[:, 2:3]) > 1e-9, Hx1[:, 2:3], 1e-9
-    )
-    err_fwd = jnp.sum((Hx1_xy - x2) ** 2, axis=-1)
+    hx0 = H[0, 0] * x1_0 + H[0, 1] * x1_1 + H[0, 2]
+    hx1 = H[1, 0] * x1_0 + H[1, 1] * x1_1 + H[1, 2]
+    hx2 = H[2, 0] * x1_0 + H[2, 1] * x1_1 + H[2, 2]
+    hx2_s = jnp.where(jnp.abs(hx2) > eps, hx2, eps)
+    err_fwd = (hx0 / hx2_s - x2_0) ** 2 + (hx1 / hx2_s - x2_1) ** 2
 
     # Safe inverse via regularized pinv/inv (for near-singular or non-finite hypotheses during RANSAC)
     det = jnp.linalg.det(H)
     det_ok = jnp.isfinite(det) & (jnp.abs(det) > 1e-12)
     H_safe = jnp.where(det_ok, H, jnp.eye(3, dtype=H.dtype))
-    H_inv = jnp.linalg.inv(H_safe)
-    Hinv_x2 = x2_h @ H_inv.T
-    Hinv_x2_xy = Hinv_x2[:, :2] / jnp.where(
-        jnp.abs(Hinv_x2[:, 2:3]) > 1e-9, Hinv_x2[:, 2:3], 1e-9
-    )
-    err_bwd = jnp.sum((Hinv_x2_xy - x1) ** 2, axis=-1)
+    Hi = jnp.linalg.inv(H_safe)
+    ix0 = Hi[0, 0] * x2_0 + Hi[0, 1] * x2_1 + Hi[0, 2]
+    ix1 = Hi[1, 0] * x2_0 + Hi[1, 1] * x2_1 + Hi[1, 2]
+    ix2 = Hi[2, 0] * x2_0 + Hi[2, 1] * x2_1 + Hi[2, 2]
+    ix2_s = jnp.where(jnp.abs(ix2) > eps, ix2, eps)
+    err_bwd = (ix0 / ix2_s - x1_0) ** 2 + (ix1 / ix2_s - x1_1) ** 2
     err = 0.5 * (err_fwd + err_bwd)
     return jnp.where(det_ok & jnp.isfinite(err), err, 1e12)
 

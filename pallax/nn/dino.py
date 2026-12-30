@@ -12,6 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from pallax._jax_compat import ensure_flax_jax_compat
+
+ensure_flax_jax_compat()
+
 from flax import nnx
 import jax
 import jax.numpy as jnp

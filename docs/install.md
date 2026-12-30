@@ -9,8 +9,8 @@
 ## 环境要求
 
 - **Python**：`>=3.12`
-- **核心依赖**（见 [`pyproject.toml`](../pyproject.toml)）：`jax>=0.11.0,<0.12.2`、`flax>=0.12.0`、`flatbuffers>=25.0`、`grain>=0.2.19`、`opencv-python-headless>=4.10`、`numpy>=2.0`、`scipy>=1.14`、`pillow>=11.0`
-- **NVIDIA GPU（可选）**：CUDA 13（`jax[cuda13]>=0.11.0,<0.12.2`）或 CUDA 12（`jax[cuda12]>=0.11.0,<0.12.2`）
+- **核心依赖**（见 [`pyproject.toml`](../pyproject.toml)）：`jax>=0.11.0`、`flax>=0.12.0`、`flatbuffers>=25.0`、`grain>=0.2.19`、`opencv-python-headless>=4.10`、`numpy>=2.0`、`scipy>=1.14`、`pillow>=11.0`
+- **NVIDIA GPU（可选）**：CUDA 13（`jax[cuda13]>=0.11.0`）或 CUDA 12（`jax[cuda12]>=0.11.0`）
 - **开发测试**：`pytest>=8.0`、`optax>=0.2.0`、`ruff>=0.8`
 
 ---

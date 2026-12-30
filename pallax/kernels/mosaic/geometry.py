@@ -399,7 +399,11 @@ def mosaic_match_descriptors_top2(
     reduction kernels). Automatically tiles into 1024-row strips above ``8192 x 8192``.
     Returns ``(nn12, top1_sim, top2_sim, nn21_or_none)``.
     """
-    prec = jax.lax.DotAlgorithmPreset.F16_F16_F32 if use_fp16_tc else None
+    prec = (
+        jax.lax.DotAlgorithmPreset.F16_F16_F32
+        if use_fp16_tc
+        else jax.lax.Precision.HIGHEST
+    )
     B1, B2 = desc1.shape[0], desc2.shape[0]
     D = desc1.shape[1]
 

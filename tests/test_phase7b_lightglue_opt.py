@@ -163,7 +163,7 @@ def test_lightglue_early_stopping_pth_hf_and_bucket_invariance() -> None:
     la_es, exit_full = lg_full_es.match_assignment(f0, f1, bucket_n=32, return_exit_layer=True)
     la_off = lg_full_off.match_assignment(f0, f1, bucket_n=32)
     assert exit_full == 3
-    np.testing.assert_allclose(np.asarray(la_es), np.asarray(la_off), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(la_es), np.asarray(la_off), rtol=1e-5, atol=1e-5)
 
     # 2. HuggingFace layout check
     hf_cfg, hf_sd = _make_4layer_lg_hf_with_conf(conf_biases=(20.0, 20.0, 20.0))

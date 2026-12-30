@@ -244,6 +244,9 @@ def cmd_export_aot(args: argparse.Namespace, extra: Sequence[str]) -> int:
 
 
 def cmd_info(args: argparse.Namespace, extra: Sequence[str]) -> int:
+    from pallax._jax_compat import ensure_flax_jax_compat
+
+    ensure_flax_jax_compat()
     import flax
     import jax
 
