@@ -16,7 +16,9 @@ from pallax.kernels.mosaic import (
     mosaic_mvs_eval_cost_pair,
     mosaic_mvs_precompute_ref_bilateral,
     mosaic_mvs_propagate_planes_8nb,
+    pack_mvs_src_quads,
 )
+from pallax.kernels.mosaic.runtime import has_inline_mgpu
 from pallax.types import PatchMatchState
 
 
@@ -629,6 +631,7 @@ def _evaluate_hypothesis_cost_pair_half(
     src_indices: Optional[jnp.ndarray] = None,
     src_hws: Optional[jnp.ndarray] = None,
     src_valid: Optional[jnp.ndarray] = None,
+    src_quads: Optional[jnp.ndarray] = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
     """Paired register-fused NCC evaluator loading bilateral weights ONCE for two hypotheses."""
     H_half, W_half = depth0.shape
@@ -674,6 +677,7 @@ def _evaluate_hypothesis_cost_pair_half(
                 src_indices=src_indices,
                 src_hws=src_hws,
                 src_valid=src_valid,
+                src_quads=src_quads,
             )
             if fused is not None:
                 return fused
@@ -861,6 +865,7 @@ def _patchmatch_solve_view_core(
     src_indices: Optional[jnp.ndarray] = None,
     src_hws: Optional[jnp.ndarray] = None,
     src_valid: Optional[jnp.ndarray] = None,
+    src_quads: Optional[jnp.ndarray] = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Packed Red-Black Checkerboard PatchMatch Stereo solver accepting pre-centered FP16 source bank."""
     H, W = ref_gray.shape
@@ -876,6 +881,8 @@ def _patchmatch_solve_view_core(
     row_dys = jnp.asarray(coords_1d, dtype=jnp.float32)
 
     sd = src_depths if use_geom else None
+    if src_quads is None and src_hws is None and has_inline_mgpu():
+        src_quads = pack_mvs_src_quads(src_grays_c)
 
     d_mid = jnp.float32(0.5) * (d_min_s + d_max_s)
     init_d_clean = jnp.clip(
@@ -946,6 +953,7 @@ def _patchmatch_solve_view_core(
             src_indices=src_indices,
             src_hws=src_hws,
             src_valid=src_valid,
+            src_quads=src_quads,
         )
 
     # Keep Red/Black state packed throughout iter_body (eliminates full-grid gather/scatter)
@@ -1091,6 +1099,8 @@ def _solve_photo_multiscale_core(
     src_hws_coarse: Optional[jnp.ndarray] = None,
     src_indices: Optional[jnp.ndarray] = None,
     src_valid: Optional[jnp.ndarray] = None,
+    src_quads: Optional[jnp.ndarray] = None,
+    src_quads_coarse: Optional[jnp.ndarray] = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Shared coarse-to-fine Stage-1 Photometric PatchMatch core for single-view and shared-bank paths."""
     H, W = ref_gray.shape
@@ -1129,6 +1139,7 @@ def _solve_photo_multiscale_core(
             src_indices=src_indices,
             src_hws=src_hws_coarse,
             src_valid=src_valid,
+            src_quads=src_quads_coarse,
         )
         init_d = jnp.clip(jax.image.resize(dc, (H, W), method="bilinear"), d_min_s, d_max_s)
         init_n = safe_normalize(jax.image.resize(nc, (H, W, 3), method="bilinear"), eps=1e-8)
@@ -1162,6 +1173,7 @@ def _solve_photo_multiscale_core(
         src_indices=src_indices,
         src_hws=src_hws,
         src_valid=src_valid,
+        src_quads=src_quads,
     )
     return d_est, n_est, c_est, jnp.median(c_est)
 
@@ -1515,6 +1527,8 @@ def _photo_shared_chunk_body(
     top_k_views: int,
     use_coarse: bool,
     src_valid_b: Optional[jnp.ndarray] = None,
+    all_quads: Optional[jnp.ndarray] = None,
+    all_quads_coarse: Optional[jnp.ndarray] = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Vmap body for shared-bank batched Stage-1 Photometric PatchMatch."""
     def _one_view(rp, rk, sp, sk, rr, tr, dmn, dmx, k, sv):
@@ -1546,6 +1560,8 @@ def _photo_shared_chunk_body(
             src_Ks_coarse=src_Ks_c,
             src_indices=sp,
             src_valid=sv,
+            src_quads=all_quads,
+            src_quads_coarse=all_quads_coarse if use_coarse else None,
         )
 
     in_axes = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0 if src_valid_b is not None else None)
@@ -1577,6 +1593,7 @@ def _geom_shared_chunk_body(
     step: int,
     top_k_views: int,
     src_valid_b: Optional[jnp.ndarray] = None,
+    all_quads: Optional[jnp.ndarray] = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Vmap body for shared-bank batched Stage-2 Geometric Consistency PatchMatch."""
     def _one_view(rp, rk, sp, sk, rr, tr, inm, dmn, dmx, k, sv):
@@ -1604,6 +1621,7 @@ def _geom_shared_chunk_body(
             True,
             src_indices=sp,
             src_valid=sv,
+            src_quads=all_quads,
         )
         return d_est, n_est, c_est, jnp.median(c_est)
 
@@ -1653,6 +1671,8 @@ def _patchmatch_photo_shared_batch_gpu(
     V_pool, H, W = all_grays.shape
     if all_grays_c is None:
         all_grays_c = _center_gray_fp16(all_grays)
+    use_quads = has_inline_mgpu()
+    all_quads = pack_mvs_src_quads(all_grays_c) if use_quads else None
     if use_coarse:
         Hc, Wc = max(32, H // 2), max(32, W // 2)
         sx, sy = Wc / float(W), Hc / float(H)
@@ -1661,10 +1681,12 @@ def _patchmatch_photo_shared_batch_gpu(
             all_g_coarse = jax.image.resize(all_clean, (V_pool, Hc, Wc), method="bilinear")
         if all_g_coarse_c is None:
             all_g_coarse_c = _center_gray_fp16(all_g_coarse)
+        all_quads_coarse = pack_mvs_src_quads(all_g_coarse_c) if use_quads else None
         k_scale = jnp.array([[sx, 1.0, sx], [1.0, sy, sy], [1.0, 1.0, 1.0]], dtype=jnp.float32)
     else:
         all_g_coarse = None
         all_g_coarse_c = None
+        all_quads_coarse = None
         k_scale = None
 
     return _photo_shared_chunk_body(
@@ -1692,6 +1714,8 @@ def _patchmatch_photo_shared_batch_gpu(
         top_k_views,
         use_coarse,
         src_valid_b=src_valid_b,
+        all_quads=all_quads,
+        all_quads_coarse=all_quads_coarse,
     )
 
 
@@ -1726,6 +1750,7 @@ def _patchmatch_geom_shared_batch_gpu(
     """Shared-bank batched Stage-2 Geometric Consistency PatchMatch (zero depth/image copies)."""
     if all_grays_c is None:
         all_grays_c = _center_gray_fp16(all_grays)
+    all_quads = pack_mvs_src_quads(all_grays_c) if has_inline_mgpu() else None
 
     return _geom_shared_chunk_body(
         all_grays,
@@ -1750,6 +1775,7 @@ def _patchmatch_geom_shared_batch_gpu(
         step,
         top_k_views,
         src_valid_b=src_valid_b,
+        all_quads=all_quads,
     )
 
 
@@ -1788,6 +1814,8 @@ def _patchmatch_photo_shared_scan_gpu(
     V_pool, H, W = all_grays.shape
     if all_grays_c is None:
         all_grays_c = _center_gray_fp16(all_grays)
+    use_quads = has_inline_mgpu()
+    all_quads = pack_mvs_src_quads(all_grays_c) if use_quads else None
     if use_coarse:
         Hc, Wc = max(32, H // 2), max(32, W // 2)
         sx, sy = Wc / float(W), Hc / float(H)
@@ -1796,10 +1824,12 @@ def _patchmatch_photo_shared_scan_gpu(
             all_g_coarse = jax.image.resize(all_clean, (V_pool, Hc, Wc), method="bilinear")
         if all_g_coarse_c is None:
             all_g_coarse_c = _center_gray_fp16(all_g_coarse)
+        all_quads_coarse = pack_mvs_src_quads(all_g_coarse_c) if use_quads else None
         k_scale = jnp.array([[sx, 1.0, sx], [1.0, sy, sy], [1.0, 1.0, 1.0]], dtype=jnp.float32)
     else:
         all_g_coarse = None
         all_g_coarse_c = None
+        all_quads_coarse = None
         k_scale = None
 
     def _scan_body(_carry, chunk_in):
@@ -1835,6 +1865,8 @@ def _patchmatch_photo_shared_scan_gpu(
             top_k_views,
             use_coarse,
             src_valid_b=sv_b,
+            all_quads=all_quads,
+            all_quads_coarse=all_quads_coarse,
         )
         if return_cost:
             return None, (pd_c, pn_c, pc_c, pmed_c)
@@ -1883,6 +1915,7 @@ def _patchmatch_geom_shared_scan_gpu(
     """Single-dispatch ``lax.scan`` Stage-2 Geometric PatchMatch with donated Stage-1 normals."""
     if all_grays_c is None:
         all_grays_c = _center_gray_fp16(all_grays)
+    all_quads = pack_mvs_src_quads(all_grays_c) if has_inline_mgpu() else None
 
     def _scan_body(_carry, chunk_in):
         if src_valid_chunks is not None:
@@ -1915,6 +1948,7 @@ def _patchmatch_geom_shared_scan_gpu(
             step,
             top_k_views,
             src_valid_b=sv_b,
+            all_quads=all_quads,
         )
         return None, (gd_c, gn_c, gc_c, gmed_c)
 

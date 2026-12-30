@@ -356,8 +356,8 @@ def refine_pnp_lm(
             J_pose = jnp.concatenate([J_rot, J_xc], axis=-1) * z_ok.astype(sdtype)[:, None, None]
             J_pose = jnp.clip(jnp.where(jnp.isfinite(J_pose), J_pose, jnp.float32(0.0)), -1e6, 1e6)
             wJ = J_pose * w.astype(sdtype)[:, None, None]
-            H = jnp.einsum("nri,nrj->ij", wJ, J_pose).astype(dtype)
-            g = jnp.einsum("nri,nr->i", wJ, jnp.clip(r2d, -1e6, 1e6).astype(sdtype)).astype(dtype)
+            H = jnp.sum(wJ[:, :, :, None] * J_pose[:, :, None, :], axis=(0, 1)).astype(dtype)
+            g = jnp.sum(wJ * jnp.clip(r2d, -1e6, 1e6).astype(sdtype)[:, :, None], axis=(0, 1)).astype(dtype)
         else:
             def local_res(delta):
                 dR = rodrigues_to_rotmat(delta[:3])
@@ -373,8 +373,9 @@ def refine_pnp_lm(
             w = jnp.where(r_norm <= huber_delta, 1.0, huber_delta / r_norm) * mask_f
             w_flat = jnp.repeat(w, 2)
 
-            H = (J * w_flat[:, None]).T @ J
-            g = (J * w_flat[:, None]).T @ r0
+            wJ_f = J * w_flat[:, None]
+            H = jnp.sum(wJ_f[:, :, None] * J[:, None, :], axis=0)
+            g = jnp.sum(wJ_f * r0[:, None], axis=0)
 
         H_ok = jnp.all(jnp.isfinite(H)) & jnp.all(jnp.isfinite(g))
         H_safe = jnp.where(H_ok, H, jnp.eye(6, dtype=dtype))

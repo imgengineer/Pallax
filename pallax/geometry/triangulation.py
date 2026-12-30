@@ -76,17 +76,17 @@ def triangulate_two_view_dlt(
     r2_c = jnp.concatenate([uv2, ones], axis=-1)
 
     if R1.ndim == 3:
-        C1 = -jnp.einsum("nji,nj->ni", R1, t1)  # (N, 3)
-        C2 = -jnp.einsum("nji,nj->ni", R2, t2)  # (N, 3)
-        d1 = jnp.einsum("ni,nij->nj", r1_c, R1)  # (N, 3)
-        d2 = jnp.einsum("ni,nij->nj", r2_c, R2)  # (N, 3)
+        C1 = -jnp.sum(R1 * t1[:, :, None], axis=1)  # (N, 3)
+        C2 = -jnp.sum(R2 * t2[:, :, None], axis=1)  # (N, 3)
+        d1 = jnp.sum(r1_c[:, :, None] * R1, axis=1)  # (N, 3)
+        d2 = jnp.sum(r2_c[:, :, None] * R2, axis=1)  # (N, 3)
         delta = C2 - C1  # (N, 3)
         C1_b, C2_b = C1, C2
     else:
         C1 = -R1.T @ t1  # (3,)
         C2 = -R2.T @ t2  # (3,)
-        d1 = r1_c @ R1  # (N, 3) since (R1^T @ v) = v @ R1
-        d2 = r2_c @ R2  # (N, 3)
+        d1 = uv1[:, 0:1] * R1[0:1, :] + uv1[:, 1:2] * R1[1:2, :] + R1[2:3, :]
+        d2 = uv2[:, 0:1] * R2[0:1, :] + uv2[:, 1:2] * R2[1:2, :] + R2[2:3, :]
         delta = (C2 - C1)[None, :]  # (1, 3)
         C1_b, C2_b = C1[None, :], C2[None, :]
 
@@ -129,16 +129,19 @@ def triangulate_multiview_dlt(
     uvs_safe = jnp.where(ok_v[:, None], uvs, jnp.asarray(0.0, dtype=dtype))
 
     # Shift origin to weighted camera center centroid so UTM coordinates stay well-conditioned
-    Cs = -jnp.einsum("vji,vj->vi", Rs_safe, ts_safe)
+    Cs = -jnp.sum(Rs_safe * ts_safe[:, :, None], axis=1)
     w_sum = jnp.sum(w)
     C_ref = jnp.sum(w[:, None] * Cs, axis=0) / jnp.maximum(w_sum, jnp.asarray(1e-12, dtype=dtype))
-    ts_local = ts_safe + jnp.einsum("vij,j->vi", Rs_safe, C_ref)
+    ts_local = ts_safe + jnp.sum(Rs_safe * C_ref[None, None, :], axis=-1)
     Ps = jnp.concatenate([Rs_safe, ts_local[:, :, None]], axis=2)
 
     ax = safe_normalize(uvs_safe[:, 0:1] * Ps[:, 2, :] - Ps[:, 0, :], axis=-1, eps=1e-12)
     ay = safe_normalize(uvs_safe[:, 1:2] * Ps[:, 2, :] - Ps[:, 1, :], axis=-1, eps=1e-12)
 
-    AtA = jnp.einsum("v,vi,vj->ij", w, ax, ax) + jnp.einsum("v,vi,vj->ij", w, ay, ay)
+    AtA = jnp.sum(
+        w[:, None, None] * (ax[:, :, None] * ax[:, None, :] + ay[:, :, None] * ay[:, None, :]),
+        axis=0,
+    )
     has_two = jnp.sum(ok_v.astype(jnp.int32)) >= 2
     ata_ok = has_two & jnp.all(jnp.isfinite(AtA))
     AtA_safe = jnp.where(ata_ok, AtA, jnp.eye(4, dtype=dtype))
@@ -168,8 +171,27 @@ def _refine_two_view_gn(
 
     def _cam_pts(X):
         if batched:
-            return jnp.einsum("nij,nj->ni", R1, X) + t1, jnp.einsum("nij,nj->ni", R2, X) + t2
-        return X @ R1.T + t1[None, :], X @ R2.T + t2[None, :]
+            c1 = jnp.sum(R1 * X[:, None, :], axis=-1) + t1
+            c2 = jnp.sum(R2 * X[:, None, :], axis=-1) + t2
+            return c1, c2
+        x0, x1, x2 = X[:, 0], X[:, 1], X[:, 2]
+        c1 = jnp.stack(
+            [
+                x0 * R1[0, 0] + x1 * R1[0, 1] + x2 * R1[0, 2] + t1[0],
+                x0 * R1[1, 0] + x1 * R1[1, 1] + x2 * R1[1, 2] + t1[1],
+                x0 * R1[2, 0] + x1 * R1[2, 1] + x2 * R1[2, 2] + t1[2],
+            ],
+            axis=-1,
+        )
+        c2 = jnp.stack(
+            [
+                x0 * R2[0, 0] + x1 * R2[0, 1] + x2 * R2[0, 2] + t2[0],
+                x0 * R2[1, 0] + x1 * R2[1, 1] + x2 * R2[1, 2] + t2[1],
+                x0 * R2[2, 0] + x1 * R2[2, 1] + x2 * R2[2, 2] + t2[2],
+            ],
+            axis=-1,
+        )
+        return c1, c2
 
     def _eval_res_and_jac(X):
         c1, c2 = _cam_pts(X)
@@ -201,9 +223,10 @@ def _refine_two_view_gn(
         x_fin = jnp.all(jnp.isfinite(X), axis=-1)
         X_safe = jnp.where(x_fin[:, None], X, jnp.asarray(0.0, dtype=dtype))
         r, J = _eval_res_and_jac(X_safe)
-        H = jnp.einsum("nri,nrj->nij", J, J) + eye3_eps[None, :, :]
-        g = jnp.einsum("nri,nr->ni", J, r)
-        dx = -jnp.einsum("nij,nj->ni", _inv_sym_3x3(H), g)
+        # Explicit fused reductions avoid batched 3x4@4x3 FP64 cuBLAS volta_dgemm_64x64_nt launches.
+        H = jnp.sum(J[:, :, :, None] * J[:, :, None, :], axis=1) + eye3_eps[None, :, :]
+        g = jnp.sum(J * r[:, :, None], axis=1)
+        dx = -jnp.sum(_inv_sym_3x3(H) * g[:, None, :], axis=-1)
         dx_ok = x_fin & jnp.all(jnp.isfinite(dx), axis=-1)
         X_new = X_safe + jnp.where(dx_ok[:, None], dx, jnp.asarray(0.0, dtype=dtype))
         c_old = jnp.sum(r * r, axis=-1)

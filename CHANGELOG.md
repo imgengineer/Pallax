@@ -4,18 +4,23 @@ All notable changes to **Pallax** are documented in this file.
 
 ## [Unreleased]
 
-### Performance & GPU Kernels (Tesla T4 / `sm_75+`)
+### Performance & GPU Kernels (Tesla T4 `sm_75` & Ampere A100 `sm_80+`)
 
-- **Fused Mosaic GPU `Lane` + Inline PTX PatchMatch MVS Kernel** (`pallax.kernels.mosaic.mosaic_mvs_eval_cost_pair`):
-  - Replaces multi-stage XLA `fori_loop`/`scan` PatchMatch cost evaluation with a single `LoweringSemantics.Lane` + `inline_mgpu` kernel fusing all `S` source views, SMEM-staged FP16 bilateral weights, texture-cached `ld.global.nc` bilinear sampling, 1-step Newton-Raphson FP32 reciprocals (`ptx_rcp_nr1`), optional Stage-2 geometric consistency, and register-only Top-K reduction.
-  - Sequential-hypothesis scheduling keeps register pressure compact for high SM occupancy while reusing SMEM weights across both hypotheses; cuts Tesla T4 PatchMatch MVS by **6.0×** (`4.86 s → 0.81 s`) and MVS cold compile by **52%** (`39.34 s → 18.91 s`).
-- **Compilation Controls & Pinned-Host Runtime** (`pallax.kernels.compilation`, `pallax.kernels.runtime`):
-  - Added `pallax_jit` (GPU `NO_AUTOTUNING` on non-cuBLAS hot paths + `paused_gc` cold tracing + automatic nested `jit`/`vmap`/`grad` option stripping), `compile_mosaic_kernels_parallel`, and `pinned_host_sharding` / `put_pinned_host`.
-  - Fixed JAX 0.12+ reverse-mode AD fallback in `_is_ad_tracing` to detect both `JVPTracer` and `LinearizeTracer` across all Mosaic GPU kernels.
-- **Zero-Copy Chaining & Pipeline I/O Optimizations**:
-  - Reuses Stage-1 decoded RGB images in Stage-5 `undistort_reconstruction(..., cached_rgbs=...)` (cutting undistortion `0.307 s → 0.072 s`, **4.3× faster**).
-  - Chains GPU-resident MVS estimates directly into `fuse_dense_views`, uses a 256-entry Jet LUT for depth previews, overlaps `write_dense_maps` + `fused.ply` export with GPU Poisson meshing, vectorizes COLMAP text/binary `points3D`/`images` writers, and stages atomic SQLite rebuilds with `synchronous=OFF; journal_mode=MEMORY`.
-  - Verified on Tesla T4 Sceaux Castle (11 images): Cold Inc `155.31 s → 127.21 s` (`-18.1%`), Warm-Disk Inc `36.49 s → 27.46 s` (`-24.7%`), Steady Inc `8.09 s → 3.77 s` (**2.15× faster**), Steady Global+Both `8.32 s → 3.34 s` (**2.49× faster**).
+- **KDA Hardware-Counter-Driven PatchMatch MVS V3b (`mosaic_mvs_eval_cost_pair`, `pack_mvs_src_quads`)**:
+  - Upgraded the fused `LoweringSemantics.Lane` + inline PTX Mosaic GPU PatchMatch kernel with 32-bit packed SMEM bilateral weights (`1× LDS.32`/tap), pre-packed 8-byte aligned `(Pool, Hs, Ws, 4)` FP16 bilinear quads (`ld.global.nc.v2.u32` + decoupled `ptx_bilinear_from_b64`), clamp-free predicated row-pipelined MLP=5 loads, and IEEE `mul+add` outer-loop homography setup (fixing `-1.19e-7` FMA border rounding for `0.00e+00` bit-exact parity).
+  - Achieves `0` spill bytes (`88` registers, `49.4%` occupancy) and hits the T4 **75.5% SM + 75.0% L1/TEX** roofline knee on smooth depth maps (`-26.2%` executed instructions); cuts production MVS kernel time by **1.60×** (`679.2 ms → 425.7 ms`) and random refinement cycles by **1.84×** (`15.78M → 8.60M`) on top of the initial fused Mosaic MVS kernel (**6.0×** over XLA loops).
+- **Pure-JAX Batched Minimal Solvers & Tiny-Matrix cuBLAS Elimination**:
+  - Replaced batched `B=32,768` cuSOLVER Jacobi SVDs in `pallax.geometry.two_view.solvers` with direct Householder QR nullspace (`_nullspace_qr_9`) and a 5-sweep 3×3 One-Sided Jacobi SVD (`_project_essential_manifold`): locked-clock T4 **8-pt Essential 28.4× faster** (`59.12 ms → 2.08 ms`), **4-pt Homography 6.5× faster** (`9.35 ms → 1.45 ms`), cutting total Sceaux Castle `cusolver_jacobi` time by **15×** (`195.3 ms → 13.0 ms`).
+  - Eliminated T4 1/32-rate FP64 `volta_dgemm_64x64` and tiny `volta_sgemm_64x64` launches across `bundle_adjustment/ceres.py` (fused elementwise `U_ii`/`g_intr`/prior assembly, 6-entry symmetric `V_blocks` scatter, zero-copy `(N_pts, 3, D)` `W` layouts, explicit 3-term coalesced FMA for `Vinv_W`: **BA kernel 2.24× faster**, `120.0 ms → 53.49 ms`), `two_view/solvers.py`, `triangulation.py`, `pnp.py`, and `dense/fusion.py` (cutting pipeline-wide `volta_dgemm` by **6.1×** and `volta_sgemm_64x64` by **33×**).
+- **Ampere / Ada (`sm_80` / `sm_86` / `sm_89`) Mosaic GPU & FP32 Precision Fixes**:
+  - Fixed an LLVM lowering crash (`Cannot select: intrinsic %llvm.nvvm.fence.proxy.async.shared_cta`) on Ampere/Ada GPUs in `pallax/kernels/mosaic/blackwell.py` by using `warpgroup_barrier()` via `plgpu.inline_mgpu` on `use_tma=False` `cp.async` paths while keeping `plgpu.commit_smem()` for Hopper/Blackwell TMA and interpret mode.
+  - Enforced `precision=jax.lax.Precision.HIGHEST` on FP32 Schur-complement GEMMs in `pallax/solvers/bundle_adjustment/ceres.py` so Ampere+ GPUs preserve full 23-bit IEEE FP32 accuracy instead of defaulting to 10-bit TF32.
+- **Compilation Controls, Pinned-Host Runtime & Full-Pipeline Async I/O Overlap**:
+  - Added `pallax_jit` (GPU `NO_AUTOTUNING` on non-cuBLAS hot paths + `paused_gc` cold tracing + automatic nested `jit`/`vmap`/`grad` option stripping), `compile_mosaic_kernels_parallel`, `pinned_host_sharding`, and fixed JAX 0.12+ reverse-mode AD fallback in `_is_ad_tracing` (`JVPTracer` + `LinearizeTracer`).
+  - Reuses Stage-1 decoded RGB images in Stage-5 `undistort_reconstruction(..., cached_rgbs=...)`, splits GPU unprojection (`prepare_undistorted_export`) from pure-CPU workspace writing (`write_undistorted_workspace`), overlaps `_save_database` with sparse SfM, overlaps `write_reconstruction` + `write_undistorted_workspace` with GIL-free GPU PatchMatch MVS (after vectorized `select_source_views_and_depth_ranges`), overlaps `write_dense_maps` + `fused.ply` with GPU Poisson meshing, and adds chunked early-exit `count_meshable_points` + native FP32 Poisson preprocessing.
+- **Verified End-to-End Sceaux Castle Benchmarks (11 images, `--mvs-max-size 480`)**:
+  - **Tesla T4 (`sm_75`)**: Steady Inc+Poisson `8.09 s → 3.77 s →` **`2.83 s`** (best `2.74 s`, **18.1× faster** than official COLMAP 4.2.1 CUDA `51.13 s`; Warm-Disk `32.98 s`), Steady Global+Both `8.32 s → 3.34 s →` **`2.88 s`** settled (4-run median `3.18 s`; Warm-Disk `28.30 s`).
+  - **NVIDIA A100 80GB (`sm_80`)**: Cold Inc `67.52 s`, Warm-Disk Inc `19.60 s` / Global `19.18 s`, Steady Inc+Poisson **`0.97 s`** (best `0.955 s`), Steady Global+Both **`1.25 s`** (best `1.09 s`).
 
 ## [0.1.0] - 2026-12-30
 

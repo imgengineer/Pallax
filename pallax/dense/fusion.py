@@ -193,9 +193,29 @@ def _fuse_single_view_impl(
     ref_normal_safe = jnp.where(
         ref_valid[:, :, None], ref_normal_s, jnp.array([0.0, 0.0, -1.0], dtype=jnp.float32)
     )
+    def _matvec_3x3_hw(M: jnp.ndarray, v: jnp.ndarray, *, transpose: bool = False) -> jnp.ndarray:
+        x, y, z = v[..., 0], v[..., 1], v[..., 2]
+        if transpose:
+            return jnp.stack(
+                [
+                    M[0, 0] * x + M[1, 0] * y + M[2, 0] * z,
+                    M[0, 1] * x + M[1, 1] * y + M[2, 1] * z,
+                    M[0, 2] * x + M[1, 2] * y + M[2, 2] * z,
+                ],
+                axis=-1,
+            )
+        return jnp.stack(
+            [
+                M[0, 0] * x + M[0, 1] * y + M[0, 2] * z,
+                M[1, 0] * x + M[1, 1] * y + M[1, 2] * z,
+                M[2, 0] * x + M[2, 1] * y + M[2, 2] * z,
+            ],
+            axis=-1,
+        )
+
     p_ref_cam = ref_depth_safe[:, :, None] * rays  # (H, W, 3)
-    p_world = jnp.einsum("ji,hwj->hwi", ref_R, p_ref_cam - ref_t[None, None, :])
-    n_world = safe_normalize(jnp.einsum("ji,hwj->hwi", ref_R, ref_normal_safe), eps=1e-8)
+    p_world = _matvec_3x3_hw(ref_R, p_ref_cam - ref_t[None, None, :], transpose=True)
+    n_world = safe_normalize(_matvec_3x3_hw(ref_R, ref_normal_safe, transpose=True), eps=1e-8)
 
     C_ref = -jnp.einsum("ji,j->i", ref_R, ref_t)
     ray_ref_u = safe_normalize(p_world - C_ref[None, None, :], eps=1e-8)
@@ -212,7 +232,7 @@ def _fuse_single_view_impl(
         vw = src_hws[s_idx, 1] if src_hws is not None else None
 
         # Project reference world point into source view
-        p_sc = jnp.einsum("ij,hwj->hwi", Rs, p_world) + ts[None, None, :]
+        p_sc = _matvec_3x3_hw(Rs, p_world) + ts[None, None, :]
         z_proj = p_sc[:, :, 2]
         sz = jnp.where(z_proj > 1e-4, z_proj, 1e-4)
         u_s = fx_s * (p_sc[:, :, 0] / sz) + Ks[0, 2] - 0.5
@@ -233,15 +253,15 @@ def _fuse_single_view_impl(
         n_src_cam_safe = jnp.where(
             src_finite[:, :, None], n_src_cam, jnp.array([0.0, 0.0, -1.0], dtype=jnp.float32)
         )
-        n_src_w = safe_normalize(jnp.einsum("ji,hwj->hwi", Rs, n_src_cam_safe), eps=1e-8)
+        n_src_w = safe_normalize(_matvec_3x3_hw(Rs, n_src_cam_safe, transpose=True), eps=1e-8)
 
         # Back-project source estimated 3D point into reference view
         x_sc = (u_s + 0.5 - Ks[0, 2]) / fx_s * d_src_safe
         y_sc = (v_s + 0.5 - Ks[1, 2]) / fy_s * d_src_safe
         p_src_est_cam = jnp.stack([x_sc, y_sc, d_src_safe], axis=-1)
-        p_src_w = jnp.einsum("ji,hwj->hwi", Rs, p_src_est_cam - ts[None, None, :])
+        p_src_w = _matvec_3x3_hw(Rs, p_src_est_cam - ts[None, None, :], transpose=True)
 
-        p_back = jnp.einsum("ij,hwj->hwi", ref_R, p_src_w) + ref_t[None, None, :]
+        p_back = _matvec_3x3_hw(ref_R, p_src_w) + ref_t[None, None, :]
         zb = jnp.where(p_back[:, :, 2] > 1e-4, p_back[:, :, 2], 1e-4)
         u_b = ref_fx * (p_back[:, :, 0] / zb) + ref_K[0, 2] - 0.5
         v_b = ref_fy * (p_back[:, :, 1] / zb) + ref_K[1, 2] - 0.5

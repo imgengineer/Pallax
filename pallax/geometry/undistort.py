@@ -577,116 +577,137 @@ def undistort_reconstruction(
     _flush_singles()
 
     if output_dir is not None:
-        out_p = Path(output_dir)
-        imgs_dir = out_p / "images"
-        sparse_dir = out_p / "sparse"
-        stereo_dir = out_p / "stereo"
-        imgs_dir.mkdir(parents=True, exist_ok=True)
-        (stereo_dir / "depth_maps").mkdir(parents=True, exist_ok=True)
-        (stereo_dir / "normal_maps").mkdir(parents=True, exist_ok=True)
-
-        # Write undistorted pinhole sparse model + images matching official COLMAP image_undistorter
-        pinhole_rec = Reconstruction(points3D=rec.points3D)
-        pm_cfg_lines = []
-        fusion_lines = []
-        use_cv2_write = has_opencv()
-        cv2_mod = None
-        if use_cv2_write:
-            import cv2 as cv2_mod  # type: ignore
-
-        sorted_views = sorted(views.items())
-
-        # Batch keypoint unprojection in bounded chunks across all cameras (single GPU pass)
-        cam_ids_ordered: List[int] = []
-        cam_id_to_idx: Dict[int, int] = {}
-        xys_parts: List[np.ndarray] = []
-        cidx_parts: List[np.ndarray] = []
-        view_slices: List[Tuple[int, int, int]] = []
-        off = 0
-        for iid, _v in sorted_views:
-            orig_img = rec.images[iid]
-            n_i = int(len(orig_img.xys))
-            if n_i > 0:
-                cid = orig_img.camera_id
-                cidx = cam_id_to_idx.get(cid)
-                if cidx is None:
-                    cidx = len(cam_ids_ordered)
-                    cam_id_to_idx[cid] = cidx
-                    cam_ids_ordered.append(cid)
-                xys_parts.append(np.asarray(orig_img.xys, dtype=np.float64))
-                cidx_parts.append(np.full((n_i,), cidx, dtype=np.int32))
-                view_slices.append((iid, off, off + n_i))
-                off += n_i
-
-        rays_by_iid: Dict[int, np.ndarray] = {}
-        if xys_parts:
-            cam_u_arr = np.stack([rec.cameras[cid].to_unified() for cid in cam_ids_ordered], axis=0)
-            rays_all = unproject_keypoints_chunked(
-                np.concatenate(xys_parts, axis=0),
-                np.concatenate(cidx_parts, axis=0),
-                cam_u_arr,
-                chunk_size=65536,
-            )
-            for iid, s0, s1 in view_slices:
-                rays_by_iid[iid] = rays_all[s0:s1]
-
-        # Write undistorted images in parallel
-        write_jobs = [(_output_image_path(imgs_dir, v.name), v.rgb) for _iid, v in sorted_views]
-        png_params = [int(cv2_mod.IMWRITE_PNG_COMPRESSION), 1] if use_cv2_write else None
-
-        def _write_one(job: Tuple[Path, np.ndarray]) -> None:
-            dst_img, rgb_arr = job
-            if use_cv2_write:
-                bgr = cv2_mod.cvtColor(rgb_arr, cv2_mod.COLOR_RGB2BGR)
-                ok = (
-                    cv2_mod.imwrite(str(dst_img), bgr, png_params)
-                    if dst_img.suffix.lower() == ".png"
-                    else cv2_mod.imwrite(str(dst_img), bgr)
-                )
-                if not ok:
-                    raise OSError(f"Failed to write undistorted image: {dst_img}")
-            else:
-                Image.fromarray(rgb_arr).save(dst_img)
-
-        n_workers = min(len(write_jobs), max(1, min(8, os.cpu_count() or 4)))
-        if n_workers > 1:
-            with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                list(pool.map(_write_one, write_jobs))
-        else:
-            for job in write_jobs:
-                _write_one(job)
-
-        for iid, v in sorted_views:
-            pinhole_rec.cameras[iid] = Camera(
-                iid,
-                "PINHOLE",
-                v.width,
-                v.height,
-                np.array([v.K[0, 0], v.K[1, 1], v.K[0, 2], v.K[1, 2]], dtype=np.float64),
-            )
-            orig_img = rec.images[iid]
-            rays = rays_by_iid.get(iid)
-            if rays is not None:
-                xys = rays * v.K.diagonal()[:2] + v.K[:2, 2]
-            else:
-                xys = orig_img.xys
-            pinhole_rec.images[iid] = RegisteredImage(
-                image_id=iid,
-                name=v.name,
-                camera_id=iid,
-                qvec=orig_img.qvec.copy(),
-                tvec=orig_img.tvec.copy(),
-                xys=xys,
-                point3D_ids=orig_img.point3D_ids.copy(),
-            )
-            pm_cfg_lines.extend([v.name, "__auto__, 20"])
-            fusion_lines.append(v.name)
-
-        write_reconstruction(pinhole_rec, sparse_dir, binary=True, text=False)
-        (stereo_dir / "patch-match.cfg").write_text("\n".join(pm_cfg_lines) + "\n", encoding="utf-8")
-        (stereo_dir / "fusion.cfg").write_text("\n".join(fusion_lines) + "\n", encoding="utf-8")
+        pinhole_rec = prepare_undistorted_export(rec, views)
+        write_undistorted_workspace(pinhole_rec, views, output_dir)
 
     return views
+
+
+def prepare_undistorted_export(
+    rec: Reconstruction,
+    views: Dict[int, UndistortedView],
+) -> Reconstruction:
+    """Build the undistorted PINHOLE ``Reconstruction`` in memory (single GPU keypoint pass, no disk I/O)."""
+    pinhole_rec = Reconstruction(points3D=rec.points3D)
+    sorted_views = sorted(views.items())
+
+    # Batch keypoint unprojection in bounded chunks across all cameras (single GPU pass)
+    cam_ids_ordered: List[int] = []
+    cam_id_to_idx: Dict[int, int] = {}
+    xys_parts: List[np.ndarray] = []
+    cidx_parts: List[np.ndarray] = []
+    view_slices: List[Tuple[int, int, int]] = []
+    off = 0
+    for iid, _v in sorted_views:
+        orig_img = rec.images[iid]
+        n_i = int(len(orig_img.xys))
+        if n_i > 0:
+            cid = orig_img.camera_id
+            cidx = cam_id_to_idx.get(cid)
+            if cidx is None:
+                cidx = len(cam_ids_ordered)
+                cam_id_to_idx[cid] = cidx
+                cam_ids_ordered.append(cid)
+            xys_parts.append(np.asarray(orig_img.xys, dtype=np.float64))
+            cidx_parts.append(np.full((n_i,), cidx, dtype=np.int32))
+            view_slices.append((iid, off, off + n_i))
+            off += n_i
+
+    rays_by_iid: Dict[int, np.ndarray] = {}
+    if xys_parts:
+        cam_u_arr = np.stack([rec.cameras[cid].to_unified() for cid in cam_ids_ordered], axis=0)
+        rays_all = unproject_keypoints_chunked(
+            np.concatenate(xys_parts, axis=0),
+            np.concatenate(cidx_parts, axis=0),
+            cam_u_arr,
+            chunk_size=65536,
+        )
+        for iid, s0, s1 in view_slices:
+            rays_by_iid[iid] = rays_all[s0:s1]
+
+    for iid, v in sorted_views:
+        pinhole_rec.cameras[iid] = Camera(
+            iid,
+            "PINHOLE",
+            v.width,
+            v.height,
+            np.array([v.K[0, 0], v.K[1, 1], v.K[0, 2], v.K[1, 2]], dtype=np.float64),
+        )
+        orig_img = rec.images[iid]
+        rays = rays_by_iid.get(iid)
+        if rays is not None:
+            xys = rays * v.K.diagonal()[:2] + v.K[:2, 2]
+        else:
+            xys = orig_img.xys
+        pinhole_rec.images[iid] = RegisteredImage(
+            image_id=iid,
+            name=v.name,
+            camera_id=iid,
+            qvec=orig_img.qvec.copy(),
+            tvec=orig_img.tvec.copy(),
+            xys=xys,
+            point3D_ids=orig_img.point3D_ids.copy(),
+        )
+    return pinhole_rec
+
+
+def write_undistorted_workspace(
+    pinhole_rec: Reconstruction,
+    views: Dict[int, UndistortedView],
+    output_dir: str | Path,
+    *,
+    max_workers: Optional[int] = None,
+) -> None:
+    """Write undistorted images, COLMAP PINHOLE sparse model, and stereo configs (pure CPU/disk I/O)."""
+    out_p = Path(output_dir)
+    imgs_dir = out_p / "images"
+    sparse_dir = out_p / "sparse"
+    stereo_dir = out_p / "stereo"
+    imgs_dir.mkdir(parents=True, exist_ok=True)
+    (stereo_dir / "depth_maps").mkdir(parents=True, exist_ok=True)
+    (stereo_dir / "normal_maps").mkdir(parents=True, exist_ok=True)
+
+    use_cv2_write = has_opencv()
+    cv2_mod = None
+    if use_cv2_write:
+        import cv2 as cv2_mod  # type: ignore
+
+    sorted_views = sorted(views.items())
+    write_jobs = [(_output_image_path(imgs_dir, v.name), v.rgb) for _iid, v in sorted_views]
+    png_params = [int(cv2_mod.IMWRITE_PNG_COMPRESSION), 1] if use_cv2_write else None
+
+    def _write_one(job: Tuple[Path, np.ndarray]) -> None:
+        dst_img, rgb_arr = job
+        if use_cv2_write:
+            bgr = cv2_mod.cvtColor(rgb_arr, cv2_mod.COLOR_RGB2BGR)
+            ok = (
+                cv2_mod.imwrite(str(dst_img), bgr, png_params)
+                if dst_img.suffix.lower() == ".png"
+                else cv2_mod.imwrite(str(dst_img), bgr)
+            )
+            if not ok:
+                raise OSError(f"Failed to write undistorted image: {dst_img}")
+        else:
+            Image.fromarray(rgb_arr).save(dst_img)
+
+    default_workers = max(1, min(8, os.cpu_count() or 4))
+    n_workers = min(len(write_jobs), max(1, int(max_workers)) if max_workers is not None else default_workers)
+    if n_workers > 1:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            list(pool.map(_write_one, write_jobs))
+    else:
+        for job in write_jobs:
+            _write_one(job)
+
+    pm_cfg_lines: List[str] = []
+    fusion_lines: List[str] = []
+    for _iid, v in sorted_views:
+        pm_cfg_lines.extend([v.name, "__auto__, 20"])
+        fusion_lines.append(v.name)
+
+    write_reconstruction(pinhole_rec, sparse_dir, binary=True, text=False)
+    (stereo_dir / "patch-match.cfg").write_text("\n".join(pm_cfg_lines) + "\n", encoding="utf-8")
+    (stereo_dir / "fusion.cfg").write_text("\n".join(fusion_lines) + "\n", encoding="utf-8")
 
 
 @pallax_jit(static_argnames=("out_h", "out_w"))

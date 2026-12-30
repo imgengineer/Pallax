@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -38,7 +39,12 @@ from pallax.features.sift import (
 )
 from pallax.geometry.camera import Camera
 from pallax.geometry.two_view import TwoViewGeometry, verify_image_pairs_batch
-from pallax.geometry.undistort import UndistortedView, undistort_reconstruction
+from pallax.geometry.undistort import (
+    UndistortedView,
+    prepare_undistorted_export,
+    undistort_reconstruction,
+    write_undistorted_workspace,
+)
 from pallax.io.colmap import (
     Reconstruction,
     _atomic_write_text as _atomic_write_text,
@@ -674,6 +680,7 @@ def _stage_reconstruct_sparse(
     global_config: Optional[GlobalSfMConfig] = None,
     hierarchical_config: Optional[HierarchicalSfMConfig] = None,
     gravity_dirs: Optional[Dict[int, np.ndarray]] = None,
+    defer_export: bool = False,
     verbose: bool = True,
 ) -> Tuple[Reconstruction, List[Reconstruction]]:
     """Stage 4: Sparse SfM (incremental, hierarchical, or global) and model export."""
@@ -735,7 +742,7 @@ def _stage_reconstruct_sparse(
         rec = all_recs[0]
     timings["sparse_sfm"] = time.perf_counter() - t0
 
-    if run_sparse:
+    if run_sparse and not defer_export:
         for m_idx, model_rec in enumerate(all_recs):
             write_reconstruction(
                 model_rec,
@@ -756,6 +763,7 @@ def _stage_dense_and_mesh(
     *,
     mesher: str = "poisson",
     cached_rgbs: Optional[Dict[int, np.ndarray]] = None,
+    pending_sparse_recs: Optional[List[Reconstruction]] = None,
     verbose: bool = True,
 ) -> Tuple[
     Dict[int, UndistortedView],
@@ -765,67 +773,88 @@ def _stage_dense_and_mesh(
     Optional[TriangleMesh],
 ]:
     """Stages 5, 6 & 7: Undistortion, PatchMatch MVS, stereo fusion, and surface meshing."""
+    from pallax.dense.mvs.io import materialize_dense_estimates
+
     dense_dir = ws_dir / "dense"
     t0 = time.perf_counter()
+    # Run GPU image rectification + single GPU keypoint unprojection on the main thread, then
+    # overlap pure-CPU/disk sparse & undistorted workspace exports with GPU-bound PatchMatch MVS.
     undist_views = undistort_reconstruction(
         rec,
         img_dir,
         max_image_size=cfg.mvs.max_image_size,
-        output_dir=dense_dir,
+        output_dir=None,
         loader_config=cfg.dataloader,
         cached_rgbs=cached_rgbs,
     )
+    pinhole_rec = prepare_undistorted_export(rec, undist_views)
     timings["undistortion"] = time.perf_counter() - t0
 
-    t0 = time.perf_counter()
-    src_views_map, depth_ranges = select_source_views_and_depth_ranges(rec, undist_views, cfg.mvs)
-    if n_dev > 1 and cfg.mvs.cache_size_gb == 0.0:
-        dense_estimates = sharded_patchmatch_mvs(
-            undist_views, src_views_map, depth_ranges, config=cfg.mvs, verbose=verbose
-        )
-    else:
-        dense_estimates = run_patchmatch_mvs(
-            undist_views,
-            src_views_map,
-            depth_ranges,
-            config=cfg.mvs,
-            verbose=verbose,
-            return_device_arrays=(cfg.mvs.cache_size_gb == 0.0),
-        )
-    timings["patchmatch_mvs"] = time.perf_counter() - t0
-
-    t0 = time.perf_counter()
-    fused_cloud = fuse_dense_views(
-        undist_views, dense_estimates, config=cfg.fusion, verbose=verbose
-    )
-    timings["stereo_fusion"] = time.perf_counter() - t0
-
-    # Batch-materialize any device-resident MVS maps on the main thread once, then overlap
-    # dense .npy/PNG and fused.ply disk writes with GPU Poisson/Delaunay surface meshing.
-    from concurrent.futures import ThreadPoolExecutor
-    from pallax.dense.mvs.io import materialize_dense_estimates
-
-    materialize_dense_estimates(dense_estimates)
-
-    def _write_dense_artifacts() -> None:
-        write_dense_maps(dense_dir, undist_views, dense_estimates)
-        if fused_cloud.xyz.shape[0] > 0:
-            write_ply(
-                dense_dir / "fused.ply",
-                fused_cloud.xyz,
-                rgb=fused_cloud.rgb,
-                normals=fused_cloud.normals,
-            )
+    def _write_sparse_and_undistorted() -> None:
+        if pending_sparse_recs:
+            for m_idx, model_rec in enumerate(pending_sparse_recs):
+                write_reconstruction(
+                    model_rec,
+                    ws_dir / "sparse" / str(m_idx),
+                    binary=cfg.export_binary,
+                    text=cfg.export_text,
+                )
+        write_undistorted_workspace(pinhole_rec, undist_views, dense_dir, max_workers=1)
 
     poisson_mesh: Optional[TriangleMesh] = None
     delaunay_mesh: Optional[TriangleMesh] = None
+    t_mvs0 = time.perf_counter()
+    # Select source views on the main thread before starting Python-heavy sparse/undistort disk writes
+    # so write_reconstruction does not contend on the GIL with view_selection; the I/O thread then
+    # overlaps completely with GIL-free GPU PatchMatch MVS + stereo fusion (~600ms).
+    src_views_map, depth_ranges = select_source_views_and_depth_ranges(rec, undist_views, cfg.mvs)
     with ThreadPoolExecutor(max_workers=1) as io_pool:
+        pre_io_fut = io_pool.submit(_write_sparse_and_undistorted)
+
+        if n_dev > 1 and cfg.mvs.cache_size_gb == 0.0:
+            dense_estimates = sharded_patchmatch_mvs(
+                undist_views, src_views_map, depth_ranges, config=cfg.mvs, verbose=verbose
+            )
+        else:
+            dense_estimates = run_patchmatch_mvs(
+                undist_views,
+                src_views_map,
+                depth_ranges,
+                config=cfg.mvs,
+                verbose=verbose,
+                return_device_arrays=(cfg.mvs.cache_size_gb == 0.0),
+            )
+        timings["patchmatch_mvs"] = time.perf_counter() - t_mvs0
+
+        t0 = time.perf_counter()
+        fused_cloud = fuse_dense_views(
+            undist_views, dense_estimates, config=cfg.fusion, verbose=verbose
+        )
+        timings["stereo_fusion"] = time.perf_counter() - t0
+
+        # Ensure sparse/0 and dense/{images,sparse,stereo} directories & files are flushed before writing dense maps.
+        pre_io_fut.result()
+
+        # Batch-materialize any device-resident MVS maps on the main thread once, then overlap
+        # dense .npy/PNG and fused.ply disk writes with GPU Poisson surface meshing.
+        materialize_dense_estimates(dense_estimates)
+
+        def _write_dense_artifacts() -> None:
+            write_dense_maps(dense_dir, undist_views, dense_estimates)
+            if fused_cloud.xyz.shape[0] > 0:
+                write_ply(
+                    dense_dir / "fused.ply",
+                    fused_cloud.xyz,
+                    rgb=fused_cloud.rgb,
+                    normals=fused_cloud.normals,
+                )
+
         io_fut = io_pool.submit(_write_dense_artifacts)
         io_joined = False
         try:
             if fused_cloud.xyz.shape[0] > 0 and mesher in ("poisson", "both"):
                 n_valid_poisson = count_meshable_points(
-                    fused_cloud.xyz, fused_cloud.normals, method="poisson"
+                    fused_cloud.xyz, fused_cloud.normals, method="poisson", min_count=10
                 )
                 if n_valid_poisson >= 10:
                     t0 = time.perf_counter()
@@ -851,7 +880,9 @@ def _stage_dense_and_mesh(
             io_joined = True
 
             if fused_cloud.xyz.shape[0] > 0 and mesher in ("delaunay", "both"):
-                n_valid_delaunay = count_meshable_points(fused_cloud.xyz, method="delaunay")
+                n_valid_delaunay = count_meshable_points(
+                    fused_cloud.xyz, method="delaunay", min_count=10
+                )
                 cam_centers = rec.camera_centers()
                 finite_cams = (
                     np.all(np.isfinite(cam_centers), axis=-1)
@@ -961,6 +992,7 @@ def run_colmap_pipeline(
                 raise ValueError(f"Existing sparse/0 reconstruction references missing camera IDs: {missing_cams}")
 
         cached_rgbs: Optional[Dict[int, np.ndarray]] = None
+        pending_sparse_recs: Optional[List[Reconstruction]] = None
         if existing_model is not None and not (run_extraction or run_matching):
             rec, all_recs = existing_model, [existing_model]
             frontend_report = {
@@ -1006,7 +1038,12 @@ def run_colmap_pipeline(
                 n_matched, n_verified, geometries = _reuse_pairs(
                     db_path, data, run_extraction=run_extraction, run_sparse=run_sparse,
                 )
-            if save_database and (run_extraction or run_matching):
+            frontend_report = _frontend_report(data, cfg, mode, n_matched, n_verified)
+            overlap_db = bool(
+                save_database and (run_extraction or run_matching) and run_sparse and existing_model is None
+            )
+            defer_sparse_export = bool(run_sparse and cfg.run_dense and existing_model is None)
+            if save_database and (run_extraction or run_matching) and not overlap_db:
                 _save_database(
                     db_path,
                     data,
@@ -1017,11 +1054,43 @@ def run_colmap_pipeline(
                     run_matching,
                     cfg.two_view.compute_relative_pose,
                 )
-            frontend_report = _frontend_report(data, cfg, mode, n_matched, n_verified)
-            del pairs, matches
+
             if existing_model is not None:
+                del pairs, matches
                 rec, all_recs = existing_model, [existing_model]
+            elif overlap_db:
+                # Overlap SQLite database writes (pure CPU/disk) with GPU-accelerated sparse SfM;
+                # mappers deep-copy cameras and treat features/images/two_view_geoms as read-only.
+                with ThreadPoolExecutor(max_workers=1) as db_pool:
+                    db_fut = db_pool.submit(
+                        _save_database,
+                        db_path,
+                        data,
+                        pairs,
+                        matches,
+                        geometries,
+                        run_extraction,
+                        run_matching,
+                        cfg.two_view.compute_relative_pose,
+                    )
+                    rec, all_recs = _stage_reconstruct_sparse(
+                        ws_dir,
+                        data,
+                        geometries,
+                        cfg,
+                        timings,
+                        mapper_type=mapper_norm,
+                        run_sparse=run_sparse,
+                        global_config=global_config,
+                        hierarchical_config=hierarchical_config,
+                        gravity_dirs=gravity_dirs,
+                        defer_export=defer_sparse_export,
+                        verbose=verbose,
+                    )
+                    db_fut.result()
+                del pairs, matches
             else:
+                del pairs, matches
                 rec, all_recs = _stage_reconstruct_sparse(
                     ws_dir,
                     data,
@@ -1033,11 +1102,24 @@ def run_colmap_pipeline(
                     global_config=global_config,
                     hierarchical_config=hierarchical_config,
                     gravity_dirs=gravity_dirs,
+                    defer_export=defer_sparse_export,
                     verbose=verbose,
                 )
+
+            if defer_sparse_export and len(rec.images) >= 2:
+                pending_sparse_recs = all_recs
+            elif defer_sparse_export:
+                for m_idx, model_rec in enumerate(all_recs):
+                    write_reconstruction(
+                        model_rec,
+                        ws_dir / "sparse" / str(m_idx),
+                        binary=cfg.export_binary,
+                        text=cfg.export_text,
+                    )
+
             # Harvest eligible Stage-1 decoded RGBs (bounded <= 2 GiB) before freeing frontend data
             # so Stage 5 undistortion skips redundant disk JPEG decoding when resolution suffices.
-            cached_rgbs: Optional[Dict[int, np.ndarray]] = None
+            cached_rgbs = None
             if cfg.run_dense and len(rec.images) >= 2:
                 mvs_decode_max = int(round(cfg.mvs.max_image_size * 1.45)) if cfg.mvs.max_image_size > 0 else 0
                 cand_rgbs: Dict[int, np.ndarray] = {}
@@ -1095,6 +1177,7 @@ def run_colmap_pipeline(
                 timings,
                 mesher=mesher_norm,
                 cached_rgbs=cached_rgbs,
+                pending_sparse_recs=pending_sparse_recs,
                 verbose=verbose,
             )
             cached_rgbs = None

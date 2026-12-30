@@ -313,3 +313,161 @@ def test_colmap_vectorized_io_roundtrip(tmp_path: Path) -> None:
     np.testing.assert_allclose(loaded_imgs[1].xys, imgs[1].xys, atol=1e-6)
     np.testing.assert_array_equal(loaded_imgs[1].point3D_ids, imgs[1].point3D_ids)
     assert loaded_imgs[2].xys.shape == (0, 2)
+
+
+def test_nullspace_qr_9_and_project_essential_jacobi_parity() -> None:
+    """Direct Householder QR nullspace and 3x3 Jacobi essential projection match SVD and handle degenerates."""
+    from pallax.geometry.two_view.solvers import _nullspace_qr_9, _project_essential_manifold
+    from pallax.types import x64_context
+
+    rng = np.random.default_rng(2026)
+    with x64_context(True):
+        for k in (5, 7, 8):
+            A = jnp.asarray(rng.normal(size=(k, 9)), dtype=jnp.float64)
+            Q = _nullspace_qr_9(A)
+            assert Q.shape == (9, 9 - k)
+            np.testing.assert_allclose(np.asarray(A @ Q), 0.0, atol=1e-12)
+            np.testing.assert_allclose(np.asarray(Q.T @ Q), np.eye(9 - k), atol=1e-12)
+
+            # Degenerate, rank-1, zero, and NaN matrices must remain finite
+            for A_bad in (
+                jnp.zeros((k, 9), dtype=jnp.float64),
+                jnp.full((k, 9), jnp.nan, dtype=jnp.float64),
+                jnp.outer(jnp.arange(1, k + 1, dtype=jnp.float64), jnp.ones(9, dtype=jnp.float64)),
+            ):
+                Q_bad = _nullspace_qr_9(A_bad)
+                assert Q_bad.shape == (9, 9 - k) and bool(jnp.all(jnp.isfinite(Q_bad)))
+
+        M = jnp.asarray(rng.normal(size=(3, 3)), dtype=jnp.float64)
+        E_jac = _project_essential_manifold(M)
+        U, _, Vt = jnp.linalg.svd(M)
+        E_svd = (U * jnp.array([1.0, 1.0, 0.0], dtype=jnp.float64)[None, :]) @ Vt
+        np.testing.assert_allclose(np.asarray(E_jac), np.asarray(E_svd), atol=1e-12)
+        assert bool(jnp.all(jnp.isfinite(_project_essential_manifold(jnp.zeros((3, 3), dtype=jnp.float64)))))
+        assert bool(jnp.all(jnp.isfinite(_project_essential_manifold(jnp.full((3, 3), jnp.nan, dtype=jnp.float64)))))
+        g_e = jax.grad(lambda X: jnp.sum(_project_essential_manifold(X) ** 2))(M)
+        assert bool(jnp.all(jnp.isfinite(g_e)))
+
+
+def test_pack_mvs_src_quads_layout_and_odd_width_parity() -> None:
+    """``pack_mvs_src_quads`` packs exact 2x2 edge-clamped FP16 quads and matches 4-load MVS on odd widths."""
+    from pallax.kernels.mosaic import pack_mvs_src_quads
+
+    rng = np.random.default_rng(99)
+    src = jnp.asarray(rng.uniform(-0.5, 0.5, size=(3, 19, 27)).astype(np.float16))
+    quads = pack_mvs_src_quads(src)
+    assert quads.shape == (3, 19, 27, 4) and quads.dtype == jnp.float16
+    # Interior quad check
+    np.testing.assert_array_equal(np.asarray(quads[:, 5, 7, 0]), np.asarray(src[:, 5, 7]))
+    np.testing.assert_array_equal(np.asarray(quads[:, 5, 7, 1]), np.asarray(src[:, 5, 8]))
+    np.testing.assert_array_equal(np.asarray(quads[:, 5, 7, 2]), np.asarray(src[:, 6, 7]))
+    np.testing.assert_array_equal(np.asarray(quads[:, 5, 7, 3]), np.asarray(src[:, 6, 8]))
+    # Bottom-right edge-clamping check
+    np.testing.assert_array_equal(np.asarray(quads[:, -1, -1, 0]), np.asarray(src[:, -1, -1]))
+    np.testing.assert_array_equal(np.asarray(quads[:, -1, -1, 1]), np.asarray(src[:, -1, -1]))
+    np.testing.assert_array_equal(np.asarray(quads[:, -1, -1, 2]), np.asarray(src[:, -1, -1]))
+    np.testing.assert_array_equal(np.asarray(quads[:, -1, -1, 3]), np.asarray(src[:, -1, -1]))
+
+    H, W, S = 19, 27, 3
+    W_half = (W + 1) // 2
+    K = jnp.array([[30.0, 0.0, W * 0.5], [0.0, 30.0, H * 0.5], [0.0, 0.0, 1.0]], dtype=jnp.float32)
+    ref_gray = jnp.asarray(rng.uniform(0.0, 1.0, size=(H, W)).astype(np.float32))
+    rays_full = _compute_ray_grid(H, W, K)
+    ys = jnp.arange(H, dtype=jnp.int32)[:, None]
+    cols = jnp.arange(W_half, dtype=jnp.int32)[None, :]
+    xs = jnp.minimum(2 * cols + (ys % 2), W - 1)
+    rays = rays_full[ys, xs]
+    wn_rb, wrh_rb, ok_rb = mosaic_mvs_precompute_ref_bilateral(ref_gray - 0.5, 2, 1, 2.0, 0.2)
+    coords_1d = np.arange(-2, 3, dtype=np.int32)
+    row_dys = jnp.asarray(coords_1d, dtype=jnp.float32)
+    col_dxs = tuple(float(v) for v in coords_1d)
+    d0 = jnp.asarray(rng.uniform(2.0, 5.0, size=(H, W_half)).astype(np.float32))
+    d1 = jnp.asarray(rng.uniform(2.0, 5.0, size=(H, W_half)).astype(np.float32))
+    n0 = _sample_random_normals(jax.random.PRNGKey(3), H, W_half, rays)
+    n1 = _sample_random_normals(jax.random.PRNGKey(4), H, W_half, rays)
+    src_Ks = jnp.broadcast_to(K[None], (S, 3, 3))
+    R_rels = jnp.broadcast_to(jnp.eye(3, dtype=jnp.float32)[None], (S, 3, 3))
+    t_rels = jnp.asarray(rng.uniform(-0.2, 0.2, size=(S, 3)).astype(np.float32))
+
+    c0_a, c1_a = _evaluate_hypothesis_cost_pair_half(
+        d0, n0, d1, n1, rays, xs, ys, wn_rb[0], wrh_rb[0], ok_rb[0], K, row_dys, col_dxs,
+        src, src_Ks, R_rels, t_rels, None, 2, 0.0, 3.0, src_quads=None,
+    )
+    c0_b, c1_b = _evaluate_hypothesis_cost_pair_half(
+        d0, n0, d1, n1, rays, xs, ys, wn_rb[0], wrh_rb[0], ok_rb[0], K, row_dys, col_dxs,
+        src, src_Ks, R_rels, t_rels, None, 2, 0.0, 3.0, src_quads=quads,
+    )
+    np.testing.assert_allclose(np.asarray(c0_b), np.asarray(c0_a), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(c1_b), np.asarray(c1_a), atol=1e-5, rtol=1e-5)
+
+
+def test_prepare_and_write_undistorted_workspace_roundtrip(tmp_path: Path) -> None:
+    """Split ``prepare_undistorted_export`` + ``write_undistorted_workspace`` matches monolithic export."""
+    from PIL import Image
+    from pallax.geometry.undistort import prepare_undistorted_export, write_undistorted_workspace
+    from pallax.io.colmap import read_reconstruction
+
+    rng = np.random.default_rng(55)
+    rgb = rng.integers(0, 255, size=(32, 48, 3), dtype=np.uint8)
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    Image.fromarray(rgb).save(img_dir / "v1.png")
+
+    cam = Camera(1, "SIMPLE_RADIAL", 48, 32, np.array([45.0, 24.0, 16.0, -0.04], dtype=np.float64))
+    reg = RegisteredImage(
+        image_id=1,
+        name="v1.png",
+        camera_id=1,
+        qvec=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
+        tvec=np.zeros(3, dtype=np.float64),
+        xys=np.array([[12.0, 10.0], [36.0, 20.0]], dtype=np.float64),
+        point3D_ids=np.array([-1, -1], dtype=np.int64),
+    )
+    rec = Reconstruction(cameras={1: cam}, images={1: reg}, points3D={})
+
+    out_mono = tmp_path / "mono"
+    out_split = tmp_path / "split"
+    views_mono = undistort_reconstruction(rec, img_dir, max_image_size=48, output_dir=out_mono)
+    views_split = undistort_reconstruction(rec, img_dir, max_image_size=48, output_dir=None)
+    pinhole_rec = prepare_undistorted_export(rec, views_split)
+    write_undistorted_workspace(pinhole_rec, views_split, out_split, max_workers=1)
+
+    assert (out_split / "images" / "v1.png").is_file()
+    assert (out_split / "stereo" / "patch-match.cfg").read_text() == (out_mono / "stereo" / "patch-match.cfg").read_text()
+    assert (out_split / "stereo" / "fusion.cfg").read_text() == (out_mono / "stereo" / "fusion.cfg").read_text()
+    r_mono = read_reconstruction(out_mono / "sparse", binary=True)
+    r_split = read_reconstruction(out_split / "sparse", binary=True)
+    np.testing.assert_allclose(r_split.images[1].xys, r_mono.images[1].xys, atol=1e-6)
+    np.testing.assert_allclose(r_split.cameras[1].params, r_mono.cameras[1].params, atol=1e-6)
+    assert set(views_mono.keys()) == set(views_split.keys())
+
+
+def test_count_meshable_points_early_exit_and_poisson_fp32_parity() -> None:
+    """``count_meshable_points(min_count=...)`` handles tail-valid clouds and FP32 Poisson matches FP64."""
+    from pallax.dense.meshing import count_meshable_points, poisson_surface_reconstruction
+
+    # Tail-valid cloud: 500 invalid points followed by 7 valid points (< 10) must return exact 7
+    pts_bad = np.full((507, 3), np.nan, dtype=np.float32)
+    nrm_bad = np.zeros((507, 3), dtype=np.float32)
+    pts_bad[500:] = np.arange(21, dtype=np.float32).reshape(7, 3)
+    nrm_bad[500:, 2] = 1.0
+    assert count_meshable_points(pts_bad, nrm_bad, method="poisson", min_count=10) == 7
+    assert count_meshable_points(pts_bad, method="delaunay", min_count=10) == 7
+
+    # Early-exit when >= 10 valid points exist at the front
+    rng = np.random.default_rng(7)
+    u = rng.normal(size=(600, 3))
+    u /= np.linalg.norm(u, axis=-1, keepdims=True)
+    pts_f32 = u.astype(np.float32)
+    nrm_f32 = u.astype(np.float32)
+    assert count_meshable_points(pts_f32, nrm_f32, method="poisson", min_count=10) >= 10
+    assert count_meshable_points(pts_f32, nrm_f32, method="poisson") == 600
+
+    # FP32 fast path vs FP64 Poisson parity on unit sphere
+    mesh_f32 = poisson_surface_reconstruction(pts_f32, nrm_f32, grid_resolution=16, pcg_iters=8)
+    mesh_f64 = poisson_surface_reconstruction(
+        pts_f32.astype(np.float64), nrm_f32.astype(np.float64), grid_resolution=16, pcg_iters=8
+    )
+    assert mesh_f32.faces.shape[0] > 0
+    assert abs(mesh_f32.faces.shape[0] - mesh_f64.faces.shape[0]) <= 8
+

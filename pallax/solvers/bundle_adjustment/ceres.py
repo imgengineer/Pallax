@@ -32,6 +32,7 @@ from .common import (
     _run_chunked_point_loop,
     _run_lm_inner_damping_loop,
     _run_pcg_linear_solve,
+    _unpack_sym_3x3,
     _unpack_sym_6x6,
 )
 
@@ -210,8 +211,11 @@ def _run_ba_lm_gpu(
         r_prior, J_prior = _analytical_prior_residual_and_jac(
             Rs_c[:N_pose], ts_c[:N_pose], prior_pos[:N_pose], prior_w[:N_pose]
         )
-        H_prior = jnp.einsum("cri,crj->cij", J_prior, J_prior).astype(acc_dtype)
-        g_prior = jnp.einsum("cri,cr->ci", J_prior, r_prior).astype(acc_dtype)
+        # Explicit 3-row sum avoids cuBLASLt 64x64 FP64 GEMM dispatch on small N_pose batches
+        H_prior = jnp.sum(
+            J_prior[:, :, :, None] * J_prior[:, :, None, :], axis=1
+        ).astype(acc_dtype)
+        g_prior = jnp.sum(J_prior * r_prior[:, :, None], axis=1).astype(acc_dtype)
         U_pose_blocks = U_pose_blocks + H_prior
         g_pose = g_pose + g_prior
 
@@ -220,8 +224,16 @@ def _run_ba_lm_gpu(
                 # Project (M, 2, 17) -> compact (M, 2, D_intr) directly (up to 17x less scatter!)
                 J_intr = jnp.einsum("mru,ku->mrk", J_u, sb_s) * obs_intr_match_s[:, None, :]
                 wJ_intr = J_intr * w_s[:, None, None]
-                U_ii = jnp.einsum("mri,mrj->ij", wJ_intr.astype(acc_dtype), J_intr.astype(acc_dtype))
-                g_intr = jnp.einsum("mrk,mr->k", wJ_intr.astype(acc_dtype), r_s.astype(acc_dtype))
+                # Fused elementwise FP64 reduction avoids cuBLASLt 64x64 split-K FP64 GEMM tile waste
+                # (~140x faster on Turing/Ada 1/32-rate FP64 GPUs for D_intr <= 17).
+                U_ii = jnp.sum(
+                    wJ_intr[:, :, :, None].astype(acc_dtype) * J_intr[:, :, None, :].astype(acc_dtype),
+                    axis=(0, 1),
+                )
+                g_intr = jnp.sum(
+                    wJ_intr.astype(acc_dtype) * r_s[:, :, None].astype(acc_dtype),
+                    axis=(0, 1),
+                )
                 U_intr_diag = jnp.diagonal(U_ii)
             else:
                 wJ_u = J_u * w_s[:, None, None]
@@ -239,9 +251,22 @@ def _run_ba_lm_gpu(
             U_intr_diag = jnp.zeros((0,), dtype=acc_dtype)
 
         wJ_pt = J_pt * w_s[:, None, None]
-        V_blocks = jnp.zeros((N_pts, 3, 3), dtype=acc_dtype).at[obs_pt].add(
-            jnp.einsum("mri,mrj->mij", wJ_pt, J_pt).astype(acc_dtype)
-        )
+        # Scatter only the 6 unique upper-triangular entries of symmetric 3x3 V_blocks (33% less atomic traffic)
+        jp0, jp1, jp2 = J_pt[:, :, 0], J_pt[:, :, 1], J_pt[:, :, 2]
+        wj0, wj1, wj2 = wJ_pt[:, :, 0], wJ_pt[:, :, 1], wJ_pt[:, :, 2]
+        v_sym_m = jnp.stack(
+            [
+                wj0[:, 0] * jp0[:, 0] + wj0[:, 1] * jp0[:, 1],
+                wj0[:, 0] * jp1[:, 0] + wj0[:, 1] * jp1[:, 1],
+                wj0[:, 0] * jp2[:, 0] + wj0[:, 1] * jp2[:, 1],
+                wj1[:, 0] * jp1[:, 0] + wj1[:, 1] * jp1[:, 1],
+                wj1[:, 0] * jp2[:, 0] + wj1[:, 1] * jp2[:, 1],
+                wj2[:, 0] * jp2[:, 0] + wj2[:, 1] * jp2[:, 1],
+            ],
+            axis=-1,
+        ).astype(acc_dtype)
+        V_sym_pt = jnp.zeros((N_pts, 6), dtype=acc_dtype).at[obs_pt].add(v_sym_m)
+        V_blocks = _unpack_sym_3x3(V_sym_pt)
         g_pt = jnp.zeros((N_pts, 3), dtype=acc_dtype).at[obs_pt].add(
             jnp.einsum("mri,mr->mi", wJ_pt, r_s).astype(acc_dtype)
         )
@@ -288,32 +313,32 @@ def _run_ba_lm_gpu(
                         jnp.einsum("mrk,mrj->mkj", wJ_intr, J_pt).astype(acc_dtype)
                     )
             elif not use_chunked_schur:
-                Wp_m = jnp.einsum("mri,mrj->mij", wJ_pose, J_pt)  # (M, 6, 3)
-                W_pose_T = (
-                    jnp.zeros((N_pts, N_pose, 6, 3), dtype=sdtype)
-                    .at[obs_pt, obs_pose_idx]
-                    .add(Wp_m)
-                    .reshape(N_pts, D_pose, 3)
+                # Scatter directly into zero-copy (N_pts, 3, D_pose) and separate (N_pts, 3, D_intr)
+                # layouts (eliminates 10 MB W_T concat, 10 MB transpose, and 64x64 cuBLAS tile waste).
+                Wp_m_3 = jnp.einsum("mri,mrj->mji", wJ_pose, J_pt)  # (M, 3, 6)
+                W_pose_3 = (
+                    jnp.zeros((N_pts, 3, N_pose, 6), dtype=sdtype)
+                    .at[obs_pt, :, obs_pose_idx]
+                    .add(Wp_m_3)
+                    .reshape(N_pts, 3, D_pose)
                 )
+                W_pose_mat = W_pose_3.reshape(3 * N_pts, D_pose)
                 if has_intr:
                     if compact_intr:
-                        W_intr_T = (
-                            jnp.zeros((N_pts, D_intr, 3), dtype=sdtype)
+                        W_intr_3 = (
+                            jnp.zeros((N_pts, 3, D_intr), dtype=sdtype)
                             .at[obs_pt]
-                            .add(jnp.einsum("mrk,mrj->mkj", wJ_intr, J_pt))
+                            .add(jnp.einsum("mrk,mrj->mjk", wJ_intr, J_pt))
                         )
                     else:
-                        Wu_m = jnp.einsum("mri,mrj->mij", wJ_u, J_pt)  # (M, 17, 3)
-                        W_cam_T = (
-                            jnp.zeros((N_pts, n_cam, UNIFIED_DIM, 3), dtype=sdtype)
-                            .at[obs_pt, obs_cam]
-                            .add(Wu_m)
+                        Wu_m_3 = jnp.einsum("mri,mrj->mji", wJ_u, J_pt)  # (M, 3, 17)
+                        W_cam_3 = (
+                            jnp.zeros((N_pts, 3, n_cam, UNIFIED_DIM), dtype=sdtype)
+                            .at[obs_pt, :, obs_cam]
+                            .add(Wu_m_3)
                         )
-                        W_intr_T = jnp.einsum("pkuj,ku->pkj", W_cam_T[:, intr_cam_idx], sb_s)
-                    W_T = jnp.concatenate([W_pose_T, W_intr_T], axis=1)
-                else:
-                    W_T = W_pose_T
-                W_T_mat = jnp.transpose(W_T, (0, 2, 1)).reshape(3 * N_pts, D_c)
+                        W_intr_3 = jnp.einsum("pjku,ku->pjk", W_cam_3[:, :, intr_cam_idx, :], sb_s)
+                    W_intr_mat = W_intr_3.reshape(3 * N_pts, D_intr)
 
         def solve_step_at_lam(lam_val):
             damp_eps_acc = jnp.asarray(
@@ -339,7 +364,9 @@ def _run_ba_lm_gpu(
                 )
                 if has_intr:
                     if compact_intr:
-                        W_Vinv_gp_intr = jnp.einsum("mrk,mr->k", J_intr.astype(dtype), we_gp_d)
+                        W_Vinv_gp_intr = jnp.sum(
+                            J_intr.astype(dtype) * we_gp_d[:, :, None], axis=(0, 1)
+                        )
                     else:
                         W_Vinv_gp_cam = (
                             jnp.zeros((n_cam, UNIFIED_DIM), dtype=dtype)
@@ -373,8 +400,15 @@ def _run_ba_lm_gpu(
                     S_pp = S_pp_half_mat + S_pp_half_mat.T
 
                     if has_intr:
-                        WV_intr_pt = jnp.einsum("pdi,pij->pdj", W_intr_pt_acc, V_inv)
-                        S_ii = jnp.einsum("pdi,pei->de", WV_intr_pt, W_intr_pt_acc).astype(dtype)
+                        WV_intr_pt = (
+                            W_intr_pt_acc[:, :, 0:1] * V_inv[:, 0:1, :]
+                            + W_intr_pt_acc[:, :, 1:2] * V_inv[:, 1:2, :]
+                            + W_intr_pt_acc[:, :, 2:3] * V_inv[:, 2:3, :]
+                        )
+                        S_ii = jnp.sum(
+                            WV_intr_pt[:, :, None, :] * W_intr_pt_acc[:, None, :, :],
+                            axis=(0, 3),
+                        ).astype(dtype)
                         S_pi = (
                             jnp.zeros((N_pose, 6, D_intr), dtype=dtype)
                             .at[obs_pose_idx]
@@ -457,10 +491,16 @@ def _run_ba_lm_gpu(
                         p_gidx = jnp.clip(p0 + jnp.arange(p_chunk, dtype=jnp.int32), 0, N_pts - 1)
                         p_valid = (p0 + jnp.arange(p_chunk, dtype=jnp.int32) < n_pts_eff).astype(sdtype)
                         Vinv_c = V_inv_s[p_gidx] * p_valid[:, None, None]
-                        WVinv_c = jnp.einsum("pdi,pij->pdj", W_c, Vinv_c)
+                        WVinv_c = (
+                            W_c[:, :, 0:1] * Vinv_c[:, 0:1, :]
+                            + W_c[:, :, 1:2] * Vinv_c[:, 1:2, :]
+                            + W_c[:, :, 2:3] * Vinv_c[:, 2:3, :]
+                        )
                         W_c_mat = jnp.transpose(W_c, (0, 2, 1)).reshape(3 * p_chunk, D_c)
-                        return S_sub_acc + (
-                            jnp.transpose(WVinv_c, (1, 0, 2)).reshape(D_c, 3 * p_chunk) @ W_c_mat
+                        return S_sub_acc + jnp.matmul(
+                            jnp.transpose(WVinv_c, (1, 0, 2)).reshape(D_c, 3 * p_chunk),
+                            W_c_mat,
+                            precision=jax.lax.Precision.HIGHEST,
                         ).astype(dtype)
 
                     W_Vinv_WT = _run_chunked_point_loop(
@@ -476,10 +516,51 @@ def _run_ba_lm_gpu(
                         mask_dtype=sdtype,
                     )
                 else:
-                    WVinv = jnp.einsum("pdi,pij->pdj", W_T, V_inv_s)
-                    W_Vinv_WT = (
-                        jnp.transpose(WVinv, (1, 0, 2)).reshape(D_c, 3 * N_pts) @ W_T_mat
+                    # Explicit 3-term coalesced FMA avoids 64x64 cuBLAS SGEMM tile waste (~16x faster)
+                    # and operates directly on zero-copy (N_pts, 3, D) layouts (zero concat/transpose).
+                    Vinv_Wp = (
+                        V_inv_s[:, :, 0:1] * W_pose_3[:, 0:1, :]
+                        + V_inv_s[:, :, 1:2] * W_pose_3[:, 1:2, :]
+                        + V_inv_s[:, :, 2:3] * W_pose_3[:, 2:3, :]
+                    )
+                    S_pp = jnp.matmul(
+                        Vinv_Wp.reshape(3 * N_pts, D_pose).T,
+                        W_pose_mat,
+                        precision=jax.lax.Precision.HIGHEST,
                     ).astype(dtype)
+                    if has_intr:
+                        Vinv_Wi = (
+                            V_inv_s[:, :, 0:1] * W_intr_3[:, 0:1, :]
+                            + V_inv_s[:, :, 1:2] * W_intr_3[:, 1:2, :]
+                            + V_inv_s[:, :, 2:3] * W_intr_3[:, 2:3, :]
+                        )
+                        Vinv_Wi_mat = Vinv_Wi.reshape(3 * N_pts, D_intr)
+                        S_pi = jnp.matmul(
+                            W_pose_mat.T,
+                            Vinv_Wi_mat,
+                            precision=jax.lax.Precision.HIGHEST,
+                        ).astype(dtype)
+                        if compact_intr:
+                            S_ii = jnp.sum(
+                                Vinv_Wi[:, :, :, None] * W_intr_3[:, :, None, :],
+                                axis=(0, 1),
+                                dtype=dtype,
+                            )
+                        else:
+                            S_ii = jnp.matmul(
+                                Vinv_Wi_mat.T,
+                                W_intr_mat,
+                                precision=jax.lax.Precision.HIGHEST,
+                            ).astype(dtype)
+                        W_Vinv_WT = jnp.concatenate(
+                            [
+                                jnp.concatenate([S_pp, S_pi], axis=1),
+                                jnp.concatenate([S_pi.T, S_ii], axis=1),
+                            ],
+                            axis=0,
+                        )
+                    else:
+                        W_Vinv_WT = S_pp
 
                 # Solve compact (D_c, D_c) Cholesky system in full dtype (FP64) for stability!
                 S_mat = (

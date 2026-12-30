@@ -158,17 +158,17 @@ Measured back-to-back in isolated subprocesses on the same **NVIDIA Tesla T4 (`1
 
 ### 2. Steady-State Per-Stage Throughput (Sceaux Castle, [`benchmarks/benchmark_vs_colmap.py`](benchmarks/benchmark_vs_colmap.py))
 
-| Pipeline Stage | `Pallax` Warm Disk (fresh proc) | `Pallax` Steady-State (Inc) | `Pallax` Steady-State (GLOMAP) | Official COLMAP 4.2.1 CUDA | Best Steady vs COLMAP |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| **Feature Extraction (SIFT + Mosaic GPU)** | 8.22 s | 0.59 s | **0.55 s** | 4.78 s (CUDA) | **8.6× faster** |
-| **Matching + Verification** | 5.81 s | 0.42 s | **0.40 s** | 1.36 s (CUDA) | **3.4× faster** |
-| **Incremental SfM (incl. BA)** | 6.08 s | **1.03 s** | — | 7.33 s (Ceres C++) | **7.1× faster** |
-| **Global SfM (GLOMAP)** | — | — | **0.63 s** | 5.20 s (GLOMAP C++) | **8.2× faster** |
-| **Image Undistortion (RGB cache reuse)** | 0.43 s | **0.07 s** | 0.09 s | 8.41 s | **117× faster** |
-| **PatchMatch MVS (`Lane`+PTX fused kernel)** | 4.84 s | **0.81 s** | 0.82 s | 11.89 s (CUDA) | **14.7× faster** |
-| **Stereo Fusion (zero-copy GPU-resident)** | 0.66 s | **0.09 s** | **0.09 s** | 1.23 s | **13.9× faster** |
-| **Poisson Meshing (`3D cuFFT`)** | 0.76 s | **0.12 s** | 0.16 s (+`0.33 s` Delaunay) | 16.14 s (PoissonRecon) | **139× faster** |
-| **Total End-to-End (SfM + Dense + Mesh)** | **27.46 s** | **3.77 s** | **3.34 s** | **51.13 s** | **15.3× faster (Cold `127.2 s`)** |
+| Pipeline Stage | T4 Warm Disk (Inc) | T4 Steady-State (Inc) | T4 Steady-State (GLOMAP) | A100 80GB Steady (Inc / GLOMAP) | Official COLMAP 4.2.1 CUDA (T4) | Best T4 Steady vs COLMAP |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Feature Extraction (SIFT + Mosaic GPU)** | 9.07 s | 0.70 s | **0.65 s** | **0.12 s** / **0.12 s** | 4.78 s (CUDA) | **7.3× faster** |
+| **Matching + Verification (QR/Jacobi)** | 8.16 s | **0.20 s** | 0.21 s | **0.09 s** / **0.10 s** | 1.36 s (CUDA) | **6.9× faster** |
+| **Incremental SfM (incl. BA)** | 7.29 s | **0.77 s** | — | **0.47 s** / — | 7.33 s (Ceres C++) | **9.6× faster** |
+| **Global SfM (GLOMAP)** | — | — | **0.44 s** *(med 0.53 s)* | — / **0.31 s** | 5.20 s (GLOMAP C++) | **11.8× faster** |
+| **Image Undistortion (RGB cache + async I/O)** | 0.46 s | **0.034 s** | **0.034 s** | **0.022 s** / **0.028 s** | 8.41 s | **247× faster** |
+| **PatchMatch MVS (64b Quad MLP=5)** | 5.47 s | **0.81 s** *(kernel 0.43 s)* | 0.87 s | **0.16 s** / **0.16 s** | 11.89 s (CUDA) | **14.8× faster** |
+| **Stereo Fusion (zero-copy GPU-resident)** | 0.91 s | **0.064 s** | 0.066 s | **0.027 s** / **0.028 s** | 1.23 s | **19.2× faster** |
+| **Poisson Meshing (`3D cuFFT`)** | 1.61 s | **0.10 s** | 0.13 s (+`0.36 s` Delaunay) | **0.031 s** / 0.034 s (+`0.26 s` Del) | 16.14 s (PoissonRecon) | **158× faster** |
+| **Total End-to-End (SfM + Dense + Mesh)** | **32.98 s** *(Glob `28.30 s`)* | **2.83 s** *(best `2.74 s`)* | **2.88 s** *(4-run med `3.18 s`)* | **0.97 s** *(Cold `67.5 s` / Warm `19.6 s`)* / **1.25 s** | **51.13 s** | **18.1× faster** *(A100 sub-sec)* |
 
 ### Dense PatchMatch MVS Depth Previews
 

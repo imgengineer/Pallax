@@ -298,6 +298,18 @@ def _fused_row_top2_mma(
     out_gmem_lay = plgpu.Layout.WG_STRIDED((128,), vec_size=1)
     oob = plgpu.OOBFillMode.PROMISE_IN_BOUNDS
 
+    def _sync_smem() -> None:
+        # plgpu.commit_smem() emits nvvm.fence.proxy.async.shared_cta (Hopper sm_90a+ only);
+        # Ampere/Ada cp.async (use_tma=False) lives in the generic proxy and needs warpgroup_barrier().
+        if use_tma or interpret is not None:
+            plgpu.commit_smem()
+        else:
+            from jax.experimental.mosaic.gpu import utils as mgpu_utils
+
+            plgpu.inline_mgpu(arg_types=(), return_type=None)(
+                lambda _ctx: mgpu_utils.warpgroup_barrier()
+            )()
+
     def kern(d1_g, d2_g, v2b_g, oi1_g, ov1_g, ov2_g, *scratch):
         mb = jax.lax.axis_index("mb")
         sl_m = pl.ds(mb * BM, BM)
@@ -322,11 +334,11 @@ def _fused_row_top2_mma(
             plgpu.copy_gmem_to_smem(d1_g.at[sl_m, pl.ds(0, 64)], a_s, a_bar)
             plgpu.barrier_wait(a_bar)
             a0_reg = plgpu.load(a_s, layout=lhs_lay)
-            plgpu.commit_smem()
+            _sync_smem()
             plgpu.copy_gmem_to_smem(d1_g.at[sl_m, pl.ds(64, 64)], a_s, a_bar)
             plgpu.barrier_wait(a_bar)
             a1_reg = plgpu.load(a_s, layout=lhs_lay)
-            plgpu.commit_smem()
+            _sync_smem()
             for pf in range(steps):
                 sl_pf = pl.ds(pf * BN, BN)
                 plgpu.copy_gmem_to_smem(d2_g.at[sl_pf, pl.ds(0, 64)], b0_s.at[pf], b_bar.at[pf])
@@ -342,7 +354,7 @@ def _fused_row_top2_mma(
                 b0_reg = plgpu.load(b0_s.at[slot].transpose((1, 0)), layout=rhs_lay)
                 b1_reg = plgpu.load(b1_s.at[slot].transpose((1, 0)), layout=rhs_lay)
                 v2b = plgpu.load(v2_s.at[slot], layout=col_lay)
-                plgpu.commit_smem()
+                _sync_smem()
                 next_nt = nt + jnp.int32(steps)
 
                 @pl.when(next_nt < jnp.int32(n_tiles))
@@ -365,7 +377,7 @@ def _fused_row_top2_mma(
             plgpu.copy_gmem_to_smem(d1_g.at[sl_m, pl.ds(0, 64)], a0_s, oob_mode=oob)
             plgpu.copy_gmem_to_smem(d1_g.at[sl_m, pl.ds(64, 64)], a1_s, oob_mode=oob)
             plgpu.wait_gmem_to_smem(0)
-            plgpu.commit_smem()
+            _sync_smem()
 
             def n_body_cp128(nt, carry):
                 cv1, ci1, cv2 = carry
@@ -375,20 +387,20 @@ def _fused_row_top2_mma(
                 plgpu.copy_gmem_to_smem(d2_g.at[sl_n, pl.ds(0, 64)], b0_s, oob_mode=oob)
                 plgpu.copy_gmem_to_smem(v2b_g.at[sl_n], v2_s, oob_mode=oob)
                 plgpu.wait_gmem_to_smem(0)
-                plgpu.commit_smem()
+                _sync_smem()
                 a0_reg = plgpu.load(a0_s, layout=lhs_lay)
                 b0_reg = plgpu.load(b0_s.transpose((1, 0)), layout=rhs_lay)
                 v2b = plgpu.load(v2_s, layout=col_lay)
-                plgpu.commit_smem()
+                _sync_smem()
                 acc0 = plgpu.layout_cast(jnp.zeros((BM, BN), dtype=jnp.float32), acc_lay)
                 acc1 = plgpu.mma(acc0, a0_reg, b0_reg)
 
                 plgpu.copy_gmem_to_smem(d2_g.at[sl_n, pl.ds(64, 64)], b0_s, oob_mode=oob)
                 plgpu.wait_gmem_to_smem(0)
-                plgpu.commit_smem()
+                _sync_smem()
                 a1_reg = plgpu.load(a1_s, layout=lhs_lay)
                 b1_reg = plgpu.load(b0_s.transpose((1, 0)), layout=rhs_lay)
-                plgpu.commit_smem()
+                _sync_smem()
                 sim_tile = plgpu.mma(acc1, a1_reg, b1_reg)
                 return _online_top2_tile_update(
                     sim_tile, v2b, cols_loc, col0, BN, cv1, ci1, cv2, top1_only=top1_only
@@ -407,9 +419,9 @@ def _fused_row_top2_mma(
                 else:
                     plgpu.copy_gmem_to_smem(v2b_g.at[sl_n], v2_s, oob_mode=oob)
                     plgpu.wait_gmem_to_smem(0)
-                    plgpu.commit_smem()
+                    _sync_smem()
                 v2b = plgpu.load(v2_s, layout=col_lay)
-                plgpu.commit_smem()
+                _sync_smem()
                 acc0 = plgpu.layout_cast(jnp.zeros((BM, BN), dtype=jnp.float32), acc_lay)
 
                 def k_body(ki, acc):
@@ -423,10 +435,10 @@ def _fused_row_top2_mma(
                         plgpu.copy_gmem_to_smem(d1_g.at[sl_m, sl_k], a_s, oob_mode=oob)
                         plgpu.copy_gmem_to_smem(d2_g.at[sl_n, sl_k], b0_s, oob_mode=oob)
                         plgpu.wait_gmem_to_smem(0)
-                        plgpu.commit_smem()
+                        _sync_smem()
                     a_reg = plgpu.load(a_s, layout=lhs_lay)
                     b_reg = plgpu.load(b0_s.transpose((1, 0)), layout=rhs_lay)
-                    plgpu.commit_smem()
+                    _sync_smem()
                     return plgpu.mma(acc, a_reg, b_reg)
 
                 sim_tile = jax.lax.fori_loop(jnp.int32(0), jnp.int32(k_iters), k_body, acc0)
@@ -439,7 +451,7 @@ def _fused_row_top2_mma(
         oi1_s[...] = fi1
         ov1_s[...] = fv1
         ov2_s[...] = fv2
-        plgpu.commit_smem()
+        _sync_smem()
         if use_tma:
             plgpu.copy_smem_to_gmem(oi1_s, oi1_g.at[sl_m])
             plgpu.copy_smem_to_gmem(ov1_s, ov1_g.at[sl_m])

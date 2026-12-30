@@ -66,6 +66,7 @@ from .mvs import (
     mosaic_mvs_eval_cost_pair,
     mosaic_mvs_precompute_ref_bilateral,
     mosaic_mvs_propagate_planes_8nb,
+    pack_mvs_src_quads,
 )
 from .runtime import (
     get_gpu_compute_capability,
@@ -124,4 +125,5 @@ __all__ = [
     "mosaic_separable_blur_2d_dynamic",
     "mosaic_sift_descriptor_hist_128",
     "mosaic_sift_orientation_hist_peaks",
+    "pack_mvs_src_quads",
 ]

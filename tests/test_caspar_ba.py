@@ -210,13 +210,14 @@ def test_caspar_linearize_and_hv_kernels_exact(model: str, params: np.ndarray):
     tile_S_sym = mosaic_caspar_tiled_schur_precond(Rs, jxc_prot, w_m, V_inv_m, tile_img)
     S_got = _unpack_sym_6x6(tile_S_sym)
     C_m = w_m[:, None, None] * jnp.eye(2, dtype=jnp.float32)[None, :, :] - (w_m * w_m)[:, None, None] * jnp.einsum(
-        "mri,mij,msj->mrs", J_pt_ref, V_inv_ref, J_pt_ref
+        "mri,mij,msj->mrs", J_pt_ref, V_inv_ref, J_pt_ref, precision=jax.lax.Precision.HIGHEST
     )
     S_ref = jnp.einsum(
         "tkri,tkrs,tksj->tij",
         J_pose_ref.reshape(T, 128, 2, 6),
         C_m.reshape(T, 128, 2, 2),
         J_pose_ref.reshape(T, 128, 2, 6),
+        precision=jax.lax.Precision.HIGHEST,
     )
     s_scale = jnp.maximum(jnp.max(jnp.abs(S_ref), axis=(-1, -2), keepdims=True), 1.0)
     assert float(jnp.max(jnp.abs(S_got - S_ref) / s_scale)) < 1e-4

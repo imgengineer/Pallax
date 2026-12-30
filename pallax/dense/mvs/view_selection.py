@@ -42,9 +42,10 @@ def select_source_views_and_depth_ranges(
         obs_p = np.empty((0,), dtype=np.int32)
         track_lens = np.zeros((n_pts,), dtype=np.int32)
         if total_raw > 0:
-            all_raw_iids = np.concatenate(
-                [np.asarray(pt.image_ids, dtype=np.int64) for pt in pts_list if len(pt.image_ids) > 0],
-                axis=0,
+            all_raw_iids = np.fromiter(
+                (iid for pt in pts_list for iid in pt.image_ids),
+                dtype=np.int64,
+                count=total_raw,
             )
             raw_p = np.repeat(np.arange(n_pts, dtype=np.int32), raw_lens)
             min_id = int(img_ids_arr[0])

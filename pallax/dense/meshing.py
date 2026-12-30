@@ -1062,36 +1062,55 @@ def poisson_surface_reconstruction(
     else:
         xyz_h, nrm_h, rgb_h = xyz, normals, rgb
 
-    pts = np.asarray(xyz_h, dtype=np.float64)
-    nrms = np.asarray(nrm_h, dtype=np.float64)
+    pts_raw = np.asarray(xyz_h)
+    pts = pts_raw if pts_raw.dtype in (np.float32, np.float64) else pts_raw.astype(np.float64)
+    nrms_raw = np.asarray(nrm_h)
+    nrms = nrms_raw if nrms_raw.dtype in (np.float32, np.float64) else nrms_raw.astype(np.float32)
     rgb_arr = np.asarray(rgb_h, dtype=np.uint8) if rgb_h is not None else None
 
     if pts.ndim != 2 or pts.shape[1] != 3 or nrms.ndim != 2 or nrms.shape != pts.shape:
         raise ValueError(f"Expected matching (N, 3) xyz and normals, got {pts.shape} and {nrms.shape}")
 
-    nrm_len = np.linalg.norm(nrms, axis=-1)
-    finite = (
-        np.all(np.isfinite(pts), axis=-1)
-        & np.all(np.isfinite(nrms), axis=-1)
-        & np.isfinite(nrm_len)
-        & (nrm_len > 1e-8)
-    )
-    if not bool(np.all(finite)):
-        pts = pts[finite]
-        nrms = nrms[finite]
-        nrm_len = nrm_len[finite]
-        if rgb_arr is not None:
-            rgb_arr = rgb_arr[finite]
+    if nrms.dtype == np.float32:
+        nrm_sq = np.einsum("ij,ij->i", nrms, nrms)
+        if np.any(np.isinf(nrm_sq)):
+            nrm_len = np.linalg.norm(nrms.astype(np.float64), axis=-1)
+        else:
+            nrm_len = np.sqrt(nrm_sq)
+    else:
+        nrm_len = np.linalg.norm(nrms, axis=-1)
+
+    all_fin_pts = bool(np.isfinite(pts).all())
+    all_fin_nrm = bool(np.isfinite(nrms).all()) and bool(np.isfinite(nrm_len).all())
+    if all_fin_pts and all_fin_nrm and bool(np.all(nrm_len > 1e-8)):
+        pass
+    else:
+        finite = (
+            np.all(np.isfinite(pts), axis=-1)
+            & np.all(np.isfinite(nrms), axis=-1)
+            & np.isfinite(nrm_len)
+            & (nrm_len > 1e-8)
+        )
+        if not bool(np.all(finite)):
+            pts = pts[finite]
+            nrms = nrms[finite]
+            nrm_len = nrm_len[finite]
+            if rgb_arr is not None:
+                rgb_arr = rgb_arr[finite]
 
     if pts.shape[0] < 10:
         raise ValueError("Need at least 10 oriented points for Poisson meshing")
 
-    nrms = (nrms / nrm_len[:, None]).astype(np.float32)
+    if nrms.dtype == np.float32 and nrm_len.dtype == np.float32:
+        nrms = nrms / nrm_len[:, None]
+    else:
+        nrms = (nrms / nrm_len[:, None]).astype(np.float32)
 
-    # Robust percentile bounding box in a SINGLE percentile pass (computed in FP64 for large UTM offsets)
+    # Robust percentile bounding box in a SINGLE percentile pass (preserves FP64 precision for FP64 UTM inputs)
     if bbox_percentile > 0.0 and pts.shape[0] >= 1000:
-        bmin, bmax, q25, q75 = np.percentile(
-            pts, [bbox_percentile, 100.0 - bbox_percentile, 25.0, 75.0], axis=0
+        bmin, bmax, q25, q75 = np.asarray(
+            np.percentile(pts, [bbox_percentile, 100.0 - bbox_percentile, 25.0, 75.0], axis=0),
+            dtype=np.float64,
         )
         iqr = np.maximum(q75 - q25, 1e-4)
         bmin = np.maximum(bmin, q25 - 4.0 * iqr)
@@ -1100,25 +1119,34 @@ def poisson_surface_reconstruction(
         center = 0.5 * (bmin + bmax)
         pad_extent = max(extent * 1.25, 1e-4) if np.isfinite(extent) else 1.0
         origin = center - 0.5 * pad_extent
-        in_box = np.all(pts >= origin[None, :], axis=-1) & np.all(
-            pts <= (origin + pad_extent)[None, :], axis=-1
+        lo_cmp = origin.astype(pts.dtype) if pts.dtype == np.float32 else origin
+        hi_cmp = (origin + pad_extent).astype(pts.dtype) if pts.dtype == np.float32 else (origin + pad_extent)
+        in_box = (
+            (pts[:, 0] >= lo_cmp[0]) & (pts[:, 0] <= hi_cmp[0])
+            & (pts[:, 1] >= lo_cmp[1]) & (pts[:, 1] <= hi_cmp[1])
+            & (pts[:, 2] >= lo_cmp[2]) & (pts[:, 2] <= hi_cmp[2])
         )
-        if int(np.sum(in_box)) >= 10:
+        n_in = int(np.sum(in_box))
+        if n_in < pts.shape[0] and n_in >= 10:
             pts = pts[in_box]
             nrms = nrms[in_box]
             if rgb_arr is not None:
                 rgb_arr = rgb_arr[in_box]
     else:
-        bmin = pts.min(axis=0)
-        bmax = pts.max(axis=0)
+        bmin = pts.min(axis=0).astype(np.float64)
+        bmax = pts.max(axis=0).astype(np.float64)
         extent = float(np.max(bmax - bmin))
         center = 0.5 * (bmin + bmax)
         pad_extent = max(extent * 1.25, 1e-4) if np.isfinite(extent) else 1.0
         origin = center - 0.5 * pad_extent
 
     scale = float(G - 1.0) / float(pad_extent)
-    pts_grid = ((pts - origin[None, :]) * scale).astype(np.float32)
-    pts_f32 = pts.astype(np.float32)
+    if pts.dtype == np.float32:
+        pts_grid = (pts - origin.astype(np.float32)[None, :]) * np.float32(scale)
+        pts_f32 = pts
+    else:
+        pts_grid = ((pts - origin[None, :]) * scale).astype(np.float32)
+        pts_f32 = pts.astype(np.float32)
 
     # Power-of-2 bucket padding avoids recompiling 3D FFT Poisson when dense point count varies
     B = bucket_size(pts_grid.shape[0], min_bucket=65536)
@@ -1781,20 +1809,60 @@ def count_meshable_points(
     normals: Optional[np.ndarray | jax.Array] = None,
     *,
     method: str = "poisson",
+    min_count: Optional[int] = None,
 ) -> int:
-    """Count finite 3D points (and valid non-zero unit normals for Poisson) suitable for meshing."""
+    """Count finite 3D points (and valid non-zero unit normals for Poisson) suitable for meshing.
+
+    When ``min_count`` is set, scans in chunks and stops as soon as at least ``min_count``
+    valid points are found (otherwise returns the exact total count).
+    """
     if isinstance(xyz, jax.Array) or isinstance(normals, jax.Array):
         xyz, normals = jax.device_get((xyz, normals))
-    pts = np.asarray(xyz, dtype=np.float64)
+    pts_raw = np.asarray(xyz)
+    pts = pts_raw if pts_raw.dtype in (np.float32, np.float64) else pts_raw.astype(np.float64)
     if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape[0] == 0:
         return 0
-    finite_xyz = np.all(np.isfinite(pts), axis=-1)
-    if str(method).strip().lower() == "poisson":
+
+    is_poisson = str(method).strip().lower() == "poisson"
+    nrm: Optional[np.ndarray] = None
+    if is_poisson:
         if normals is None:
             return 0
-        nrm = np.asarray(normals, dtype=np.float64)
+        nrm_raw = np.asarray(normals)
+        nrm = nrm_raw if nrm_raw.dtype in (np.float32, np.float64) else nrm_raw.astype(np.float64)
         if nrm.shape != pts.shape:
             return 0
-        valid = finite_xyz & np.all(np.isfinite(nrm), axis=-1) & (np.linalg.norm(nrm, axis=-1) > 1e-8)
-        return int(np.sum(valid))
-    return int(np.sum(finite_xyz))
+
+    def _count_slice(p_sl: np.ndarray, n_sl: Optional[np.ndarray]) -> int:
+        finite_xyz = np.isfinite(p_sl[:, 0]) & np.isfinite(p_sl[:, 1]) & np.isfinite(p_sl[:, 2])
+        if not is_poisson:
+            return int(np.sum(finite_xyz))
+        assert n_sl is not None
+        finite_nrm = np.isfinite(n_sl[:, 0]) & np.isfinite(n_sl[:, 1]) & np.isfinite(n_sl[:, 2])
+        if n_sl.dtype == np.float32:
+            n2 = np.einsum("ij,ij->i", n_sl, n_sl)
+            if np.any(np.isinf(n2)):
+                n_ok = np.linalg.norm(n_sl.astype(np.float64), axis=-1) > 1e-8
+            else:
+                n_ok = n2 > np.float32(1e-16)
+        else:
+            n_ok = np.linalg.norm(n_sl, axis=-1) > 1e-8
+        return int(np.sum(finite_xyz & finite_nrm & n_ok))
+
+    n_total = pts.shape[0]
+    if min_count is not None and min_count > 0 and n_total > 128:
+        target = int(min_count)
+        acc = 0
+        # Fast probe on first 64 points, then exponentially growing chunks
+        pos = 0
+        step = max(64, target * 4)
+        while pos < n_total:
+            end = min(n_total, pos + step)
+            acc += _count_slice(pts[pos:end], nrm[pos:end] if nrm is not None else None)
+            if acc >= target:
+                return acc
+            pos = end
+            step = min(65536, step * 4)
+        return acc
+
+    return _count_slice(pts, nrm)

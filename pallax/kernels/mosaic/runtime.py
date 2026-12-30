@@ -414,3 +414,127 @@ def ptx_ld_global_nc_f32(g_ir, off_i64):
         has_side_effects=False,
     )
 
+
+def ptx_pack_f16x2_u32(a_f16, b_f16):
+    """Pack two ``f16`` values into one ``i32`` (``lo=a``, ``hi=b``) for 32-bit bank-conflict-free SMEM."""
+    from jaxlib.mlir.dialects import arith as _mlir_arith
+
+    i16 = _mlir_ir.IntegerType.get_signless(16)
+    i32 = _mlir_ir.IntegerType.get_signless(32)
+    a_b16 = _mlir_arith.bitcast(i16, a_f16)
+    b_b16 = _mlir_arith.bitcast(i16, b_f16)
+    return _mlir_llvm.inline_asm(
+        i32,
+        [a_b16, b_b16],
+        "mov.b32 $0, {$1, $2};",
+        "=r,h,h",
+        has_side_effects=False,
+    )
+
+
+def ptx_unpack_lo_f16_as_f32(packed_i32):
+    """Unpack low 16 bits of ``i32`` as FP16 and convert to FP32."""
+    f32 = _mlir_ir.F32Type.get()
+    return _mlir_llvm.inline_asm(
+        f32,
+        [packed_i32],
+        "{ .reg .b16 h0, h1; mov.b32 {h0, h1}, $1; cvt.f32.f16 $0, h0; }",
+        "=f,r",
+        has_side_effects=False,
+    )
+
+
+def ptx_unpack_hi_f16_as_f32(packed_i32):
+    """Unpack high 16 bits of ``i32`` as FP16 and convert to FP32."""
+    f32 = _mlir_ir.F32Type.get()
+    return _mlir_llvm.inline_asm(
+        f32,
+        [packed_i32],
+        "{ .reg .b16 h0, h1; mov.b32 {h0, h1}, $1; cvt.f32.f16 $0, h1; }",
+        "=f,r",
+        has_side_effects=False,
+    )
+
+
+def ptx_ld_global_nc_f16x4_bilinear(g_ir, pix_off_i64, wx, wy):
+    """Single 64-bit ``ld.global.nc.v2.u32`` load of packed ``[v00, v01, v10, v11]`` FP16 + fused bilinear FMA.
+
+    Replaces 4 separate 16-bit ``ld.global.nc.u16`` loads and 4 address calculations with a single
+    8-byte aligned read-only cache load, cutting L1/TEX LSU instruction traffic 4x on Turing/Ampere.
+    """
+    i64 = _mlir_ir.IntegerType.get_signless(64)
+    f32 = _mlir_ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = _mlir_llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [pix_off_i64],
+        [-2147483648],
+        i64,
+        _mlir_llvm.GEPNoWrapFlags.none,
+    )
+    return _mlir_llvm.inline_asm(
+        f32,
+        [g_ptr, wx, wy],
+        "{ .reg .u32 p0, p1; .reg .b16 h0, h1, h2, h3; "
+        ".reg .f32 v00, v01, v10, v11, d0, d1, top, bot; "
+        "ld.global.nc.v2.u32 {p0, p1}, [$1]; "
+        "mov.b32 {h0, h1}, p0; mov.b32 {h2, h3}, p1; "
+        "cvt.f32.f16 v00, h0; cvt.f32.f16 v01, h1; cvt.f32.f16 v10, h2; cvt.f32.f16 v11, h3; "
+        "sub.f32 d0, v01, v00; fma.rn.f32 top, $2, d0, v00; "
+        "sub.f32 d1, v11, v10; fma.rn.f32 bot, $2, d1, v10; "
+        "sub.f32 d0, bot, top; fma.rn.f32 $0, $3, d0, top; }",
+        "=f,l,f,f",
+        has_side_effects=False,
+    )
+
+
+def ptx_ld_global_nc_b64_pred(g_ir, pix_off_i64, pred_i1):
+    """Predicated 64-bit ``@p ld.global.nc.v2.u32`` returning 0 when ``pred_i1`` is false (decoupled for MLP)."""
+    from jaxlib.mlir.dialects import arith as _mlir_arith
+
+    i32 = _mlir_ir.IntegerType.get_signless(32)
+    i64 = _mlir_ir.IntegerType.get_signless(64)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = _mlir_llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [pix_off_i64],
+        [-2147483648],
+        i64,
+        _mlir_llvm.GEPNoWrapFlags.none,
+    )
+    pred_i32 = _mlir_arith.extui(i32, pred_i1)
+    return _mlir_llvm.inline_asm(
+        i64,
+        [g_ptr, pred_i32],
+        "{ .reg .pred p; .reg .u32 p0, p1; "
+        "mov.u32 p0, 0; mov.u32 p1, 0; "
+        "setp.ne.u32 p, $2, 0; "
+        "@p ld.global.nc.v2.u32 {p0, p1}, [$1]; "
+        "mov.b64 $0, {p0, p1}; }",
+        "=l,l,r",
+        has_side_effects=False,
+    )
+
+
+def ptx_bilinear_from_b64(quad_i64, wx, wy):
+    """Unpack packed ``[v00, v01, v10, v11]`` FP16 quad from ``b64`` and evaluate fused bilinear FMA."""
+    f32 = _mlir_ir.F32Type.get()
+    return _mlir_llvm.inline_asm(
+        f32,
+        [quad_i64, wx, wy],
+        "{ .reg .u32 p0, p1; .reg .b16 h0, h1, h2, h3; "
+        ".reg .f32 v00, v01, v10, v11, d0, d1, top, bot; "
+        "mov.b64 {p0, p1}, $1; "
+        "mov.b32 {h0, h1}, p0; mov.b32 {h2, h3}, p1; "
+        "cvt.f32.f16 v00, h0; cvt.f32.f16 v01, h1; cvt.f32.f16 v10, h2; cvt.f32.f16 v11, h3; "
+        "sub.f32 d0, v01, v00; fma.rn.f32 top, $2, d0, v00; "
+        "sub.f32 d1, v11, v10; fma.rn.f32 bot, $2, d1, v10; "
+        "sub.f32 d0, bot, top; fma.rn.f32 $0, $3, d0, top; }",
+        "=f,l,f,f",
+        has_side_effects=False,
+    )
+
+
+
