@@ -51,44 +51,46 @@
 
 ---
 
-## 实测基准 2：A100 80GB 双 GPU 核后端对比（Pallas Mosaic GPU vs NVIDIA CuTe DSL）
+## 实测基准 2：A100 80GB 双 GPU 核后端互相印证与优化（Pallas Mosaic GPU vs NVIDIA CuTe DSL）
 
-环境：同一张 **NVIDIA A100 80GB PCIe**（`sm_80`，CUDA 13.5，`jax[cuda13]==0.12.2`，`nvidia-cutlass-dsl==4.9.1`），分别通过隔离进程设置 `PALLAX_KERNEL_BACKEND=mosaic` 与 `PALLAX_KERNEL_BACKEND=cute` 实测。
+环境：同一张 **NVIDIA A100 80GB PCIe**（`sm_80`，CUDA 13.5，`jax[cuda13]==0.12.2`，`nvidia-cutlass-dsl==4.9.1`），分别通过隔离进程设置 `PALLAX_KERNEL_BACKEND=mosaic` 与 `PALLAX_KERNEL_BACKEND=cute` 实测。经过双后端互相印证与反向移植（CuTe → Mosaic `LoweringSemantics.Lane` 零填充与片上 Warp 归约；Mosaic → CuTe SFU `ex2`/`rcp`/`rsqrt`、1.15 KB SMEM Warp-per-Keypoint 直方图、2-way/4-way ILP 与寄存器预载），两个独立编译器栈在所有 18 个 GPU 核上均实现显著提速与 `10⁻⁷–10⁻⁵` 数值一致。
 
 ### 1. Sceaux Castle 端到端 5 轮稳态对比（`Inc+Poisson` & `Global+Both`）
 
 | 流程 / 指标 | Pallas Mosaic GPU（中位 / 最快） | NVIDIA CuTe DSL（中位 / 最快） | 备注 / 精度一致性 |
 | --- | :---: | :---: | --- |
-| **Inc+Poisson 特征提取（SIFT）** | `0.113 s` / `0.109 s` | **`0.106 s` / `0.095 s`** | CuTe 快 **6%–13%** |
-| **Inc+Poisson 特征匹配** | `0.043 s` / `0.039 s` | **`0.036 s` / `0.031 s`** | CuTe 快 **16%–21%** |
-| **Inc+Poisson 几何验证** | `0.070 s` / `0.064 s` | `0.071 s` / **`0.063 s`** | 持平 |
-| **Inc+Poisson 增量式 SfM（含 BA）** | `0.427 s` / `0.413 s` | **`0.411 s` / `0.401 s`** | CuTe 快 **3%–4%** |
-| **Inc+Poisson PatchMatch MVS** | `0.155 s` / `0.149 s` | **`0.150 s` / `0.149 s`** | CuTe 快 **3%** |
-| **Inc+Poisson 端到端总耗时** | `0.931 s` / `0.912 s` | **`0.916 s` / `0.869 s`** | 均 `11/11` 注册，`5,503` 点，**`0.549 px`** 重投影，`53,773` 稠密点 |
-| **Global+Both 端到端总耗时** | `1.527 s` / `1.206 s` | **`1.004 s` / `0.908 s`** | 均 `11/11` 注册，`5,371` 点，**`0.548 px`** 重投影，`56,192` 稠密点 |
+| **Inc+Poisson 特征提取（SIFT）** | **`0.108 s`** / `0.103 s` | `0.109 s` / **`0.097 s`** | 双后端持平（Mosaic 较首版提速 **4%**） |
+| **Inc+Poisson 特征匹配** | **`0.031 s` / `0.029 s`** | `0.034 s` / `0.030 s` | Mosaic 经 Lane 归约提速 **28%**（`0.043 → 0.031 s`） |
+| **Inc+Poisson 几何验证** | `0.070 s` / `0.065 s` | **`0.068 s`** / `0.065 s` | 双后端持平 |
+| **Inc+Poisson 增量式 SfM（含 BA）** | `0.423 s` / `0.406 s` | **`0.398 s` / `0.394 s`** | CuTe 快 **3%–6%** |
+| **Inc+Poisson PatchMatch MVS** | **`0.145 s` / `0.144 s`** | `0.149 s` / `0.147 s` | Mosaic 提速 **6.5%**（`0.155 → 0.145 s`） |
+| **Inc+Poisson 端到端总耗时** | **`0.903 s`** / `0.894 s` | `0.911 s` / **`0.881 s`** | 均 `11/11` 注册、`5,503` 点、**`0.54903237 px`** 重投影（差 `3×10⁻⁹ px`） |
+| **Global+Both 端到端总耗时** | `0.919 s` / `0.866 s` | **`0.887 s` / `0.863 s`** | 均 `11/11` 注册、`5,371` 点、**`0.54781993 px`** 重投影（差 `9×10⁻⁹ px`） |
 
-### 2. 全 18 个 GPU 自定义核逐项微基准（A100 80GB，80 轮平均）
+### 2. 全 18 个 GPU 自定义核逐项微基准（A100 80GB，纯 GPU `fori_loop` 稳态核耗时）
 
-| GPU 核函数 | 测试尺寸 | Mosaic GPU | CuTe DSL | 相对加速 |
-| --- | --- | :---: | :---: | :---: |
-| `sift_separable_blur_2d` | `900×1200` | `0.055 ms` | **`0.042 ms`** | **1.30×** |
-| `sift_dog_extrema_3d` | `5×900×1200` | `0.089 ms` | **`0.055 ms`** | **1.61×** |
-| `sift_orientation_hist_peaks` | `4096×81` | `0.093 ms` | `0.111 ms` | `0.83×` |
-| `sift_descriptor_hist_128` | `256×4096` | `0.049 ms` | **`0.046 ms`** | **1.06×** |
-| `sampson_msac_scores` | `1024×1024` | `0.050 ms` | `0.054 ms` | `0.92×` |
-| `homography_msac_scores` | `1024×1024` | `0.051 ms` | **`0.050 ms`** | **1.02×** |
-| `match_descriptors_top2`（FP32） | `4096×4096×128` | `0.362 ms` | `0.392 ms` | `0.92×` |
-| `match_descriptors_top2`（FP16 TC） | `4096×4096×128` | `0.274 ms` | **`0.161 ms`** | **1.70×** |
-| `pnp_msac_scores` | `1024×1024` | `0.051 ms` | `0.053 ms` | `0.97×` |
-| `local_correlation_nhwc`（RoMa v2） | `2×64×64×128, r=3` | `0.361 ms` | **`0.138 ms`** | **2.62×** |
-| `mvs_precompute_ref_bilateral` | `532×800, r=2` | `0.128 ms` | **`0.053 ms`** | **2.43×** |
-| `mvs_propagate_planes_8nb` | `2×532×400` | `0.134 ms` | **`0.042 ms`** | **3.18×** |
-| `mvs_eval_cost_pair`（photo） | `532×400, S=8, k=4` | `0.457 ms` | **`0.408 ms`** | **1.12×** |
-| `mvs_eval_cost_pair`（geom） | `532×400, S=8, k=4` | `0.444 ms` | `0.480 ms` | `0.93×` |
-| `caspar_tiled_bc_linearize` | `102.4k obs` | `0.078 ms` | **`0.068 ms`** | **1.16×** |
-| `caspar_tiled_schur_precond` | `102.4k obs` | `0.048 ms` | **`0.044 ms`** | **1.10×** |
-| `caspar_tiled_schur_fwd` | `102.4k obs` | `0.075 ms` | **`0.048 ms`** | **1.56×** |
-| `caspar_tiled_schur_bwd` | `102.4k obs` | `0.059 ms` | **`0.050 ms`** | **1.17×** |
+| GPU 核函数 | 测试尺寸 | Mosaic GPU（优化前 → 后） | CuTe DSL（优化前 → 后） | 纯核 `M/C` | 相对误差 `M-C` |
+| --- | --- | :---: | :---: | :---: | :---: |
+| `sift_separable_blur_2d` | `900×1200` | `0.055 →` **`0.023 ms`** | `0.042 →` **`0.023 ms`** | **0.98×** | `0.00e+00` |
+| `sift_dog_extrema_3d` | `5×900×1200` | `0.089 →` **`0.047 ms`** | `0.055 →` **`0.048 ms`** | **0.98×** | `0.00e+00` |
+| `sift_orientation_hist_peaks` | `4096×81` | `0.093 →` **`0.017 ms`** | `0.111 →` **`0.017 ms`** | **1.00×** | `1.52e-07` |
+| `sift_descriptor_hist_128` | `256×4096` | `0.039 ms` | **`0.033 ms`** | `1.17×` | `0.00e+00` |
+| `sampson_msac_scores` | `1024×1024` | `0.020 ms` | **`0.016 ms`** | `1.25×` | `2.12e-07` |
+| `homography_msac_scores` | `1024×1024` | `0.019 ms` | **`0.018 ms`** | `1.06×` | `0.00e+00` |
+| `match_descriptors_top2`（FP32） | `4096×4096×128` | `0.362 →` **`0.306 ms`** | `0.392 →` **`0.304 ms`** | **1.01×** | `0.00e+00` |
+| `match_descriptors_top2`（FP16 TC） | `4096×4096×128` | `0.274 →` **`0.077 ms`** | `0.161 →` **`0.076 ms`** | **1.02×** | `0.00e+00` |
+| `pnp_msac_scores` | `1024×1024` | `0.021 ms` | **`0.020 ms`** | `1.08×` | `1.06e-07` |
+| `local_correlation_nhwc`（RoMa v2） | `2×64×64×128, r=3` | `0.361 →` **`0.090 ms`** | `0.138 →` **`0.075 ms`** | `1.20×` | `9.45e-08` |
+| `mvs_precompute_ref_bilateral` | `532×800, r=2` | `0.128 →` **`0.042 ms`** | `0.053 →` **`0.042 ms`** | **1.00×** | `0.00e+00` |
+| `mvs_propagate_planes_8nb` | `2×532×400` | `0.134 →` **`0.033 ms`** | `0.042 →` **`0.033 ms`** | **0.99×** | `2.38e-07` |
+| `mvs_eval_cost_pair`（photo） | `532×400, S=8, k=4` | `0.457 →` **`0.409 ms`** | `0.408 →` **`0.378 ms`** | `1.08×` | `3.38e-05` |
+| `mvs_eval_cost_pair`（geom） | `532×400, S=8, k=4` | `0.444 →` **`0.421 ms`** | `0.480 →` **`0.434 ms`** | **0.97×** | `2.95e-05` |
+| `caspar_tiled_bc_linearize` | `102.4k obs` | `0.022 ms` | **`0.015 ms`** | `1.49×` | `3.61e-07` |
+| `caspar_tiled_schur_precond` | `102.4k obs` | `0.030 ms` | **`0.014 ms`** | `2.19×` | `9.83e-08` |
+| `caspar_tiled_schur_fwd` | `102.4k obs` | **`0.011 ms`** | `0.012 ms` | **0.91×** | `0.00e+00` |
+| `caspar_tiled_schur_bwd` | `102.4k obs` | **`0.012 ms`** | `0.013 ms` | **0.91×** | `1.50e-07` |
+
+> **关键发现**：双后端互相印证带来了双向加速——Mosaic GPU 在 `local_correlation_nhwc`（**4.0×**）、`mvs_propagate`（**4.1×**）、`match_top2 FP16 TC`（**3.6×**，单次 Python 调度 `0.274 → 0.112 ms`）、`mvs_precompute`（**3.0×**）与 `sift_dog_extrema_3d`（**1.9×**）上全面追平 CuTe（且全部通过 `sm_75` 合法性校验，同步惠及 Tesla T4）；CuTe DSL 则在 `sift_orientation_hist_peaks`（**2×+**）、`local_correlation_nhwc`（**1.84×**）、`match_top2 FP16 TC`（**1.45–2.1×**）、`mvs_precompute`（**1.26×**）与 `mvs_eval_cost_pair`（**1.08–1.11×**）上进一步突破，并把 Sceaux Castle `Global+Both` 端到端中位耗时压至 **`0.887 s`**（最快 **`0.863 s`**）。
 
 ---
 

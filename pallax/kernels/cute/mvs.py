@@ -37,6 +37,7 @@ from .runtime import (
 if _HAS_CUTE_IMPORT:
     from .runtime import (
         ptx_bilinear_from_u32x2,
+        ptx_ex2_approx,
         ptx_fma_f32,
         ptx_ld_global_nc_f16_as_f32,
         ptx_ld_global_nc_f16x4_bilinear,
@@ -111,6 +112,9 @@ if _HAS_CUTE_IMPORT:
         if y < H and col < W_half:
             inv_2ss2 = sig[0]
             inv_2sc2 = sig[1]
+            neg_l2e = cutlass.Float32(-1.4426950408889634)
+            scale_sp = inv_2ss2 * neg_l2e
+            scale_co = inv_2sc2 * neg_l2e
             p = (y + c) & 1
             gx = col * 2 + p
             gx_c = cutlass.select_(gx >= W, cutlass.Int32(W - 1), gx)
@@ -120,7 +124,7 @@ if _HAS_CUTE_IMPORT:
             s_wd = cutlass.Float32(0.0)
             s_wdd = cutlass.Float32(0.0)
 
-            # Pass 1: cancellation-free moments centered at ref_c
+            # Pass 1: cancellation-free moments centered at ref_c (SFU ex2.approx ~1.3x faster)
             for r_i in cutlass.range_constexpr(side):
                 dy = (r_i - radius) * step
                 ry = y + dy
@@ -139,20 +143,20 @@ if _HAS_CUTE_IMPORT:
                     rp = ref[ry, rx]
                     diff = rp - ref_c
                     d2 = dy2 + cutlass.Float32(float(dx * dx))
-                    wb = cute.math.exp(-(d2 * inv_2ss2 + (diff * diff) * inv_2sc2))
+                    wb = ptx_ex2_approx(ptx_fma_f32(d2, scale_sp, (diff * diff) * scale_co))
                     s_w = s_w + wb
                     wd = wb * diff
                     s_wd = s_wd + wd
-                    s_wdd = s_wdd + wd * diff
+                    s_wdd = ptx_fma_f32(wd, diff, s_wdd)
 
             w_sum = cute.arch.fmax(s_w, cutlass.Float32(1e-8))
-            inv_w_sum = cutlass.Float32(1.0) / w_sum
+            inv_w_sum = ptx_rcp_nr1(w_sum)
             mu_d = s_wd * inv_w_sum
-            var_r = cute.arch.fmax(s_wdd * inv_w_sum - mu_d * mu_d, cutlass.Float32(0.0))
+            var_r = cute.arch.fmax(ptx_fma_f32(-mu_d, mu_d, s_wdd * inv_w_sum), cutlass.Float32(0.0))
             ref_ok = var_r >= cutlass.Float32(1e-6)
             inv_std_r = cutlass.select_(
                 ref_ok,
-                cute.math.rsqrt(cute.arch.fmax(var_r, cutlass.Float32(1e-10))),
+                ptx_rsqrt_approx(cute.arch.fmax(var_r, cutlass.Float32(1e-10))),
                 cutlass.Float32(0.0),
             )
             ok[c, y, col] = cutlass.select_(ref_ok, cutlass.Uint8(1), cutlass.Uint8(0))
@@ -176,7 +180,7 @@ if _HAS_CUTE_IMPORT:
                     rp = ref[ry, rx]
                     diff = rp - ref_c
                     d2 = dy2 + cutlass.Float32(float(dx * dx))
-                    wb = cute.math.exp(-(d2 * inv_2ss2 + (diff * diff) * inv_2sc2))
+                    wb = ptx_ex2_approx(ptx_fma_f32(d2, scale_sp, (diff * diff) * scale_co))
                     wn_v = wb * inv_w_sum
                     wrh_v = wn_v * (diff - mu_d) * inv_std_r
                     wn[c, r_i, c_i, y, col] = cutlass.Float16(wn_v)
@@ -474,26 +478,19 @@ if _HAS_CUTE_IMPORT:
             ry = rays_t[y, col, 1]
             ref_ok = rok_t[y, col] != cutlass.Uint8(0)
 
-            fx_r = refK_t[0, 0]
-            fy_r = refK_t[1, 1]
-            inv_fx_r = f_one / cutlass.select_(cute.math.absf(fx_r) > f_eps6, fx_r, f_one)
-            inv_fy_r = f_one / cutlass.select_(cute.math.absf(fy_r) > f_eps6, fy_r, f_one)
+            fx_r_0 = refK_t[0, 0]
+            fy_r_0 = refK_t[1, 1]
+            inv_fx_r = f_one / cutlass.select_(cute.math.absf(fx_r_0) > f_eps6, fx_r_0, f_one)
+            inv_fy_r = f_one / cutlass.select_(cute.math.absf(fy_r_0) > f_eps6, fy_r_0, f_one)
             step_inv_fx_r = f_step * inv_fx_r
             step_inv_fy_r = f_step * inv_fy_r
 
-            geom_w = gpar_t[0] if cutlass.const_expr(use_geom) else f_zero
-            geom_max = gpar_t[1] if cutlass.const_expr(use_geom) else f_zero
-            init_fill = ptx_fma_f32(geom_w, geom_max, f_two) if cutlass.const_expr(use_geom) else f_two
+            init_fill = ptx_fma_f32(gpar_t[0], gpar_t[1], f_two) if cutlass.const_expr(use_geom) else f_two
             sentinel = (
                 cute.arch.fmax(cutlass.Float32(1e6), ptx_fma_f32(init_fill, f_two, cutlass.Float32(10.0)))
                 if cutlass.const_expr(use_geom)
                 else cutlass.Float32(1e6)
             )
-
-            xx_f = cutlass.Float32(xs_t[y, col]) if cutlass.const_expr(use_geom) else f_zero
-            yy_f = cutlass.Float32(y) if cutlass.const_expr(use_geom) else f_zero
-            cx_r_m05 = refK_t[0, 2] - f_half if cutlass.const_expr(use_geom) else f_zero
-            cy_r_m05 = refK_t[1, 2] - f_half if cutlass.const_expr(use_geom) else f_zero
 
             # Stage bilateral weights into 32-bit packed SMEM once per pixel
             if ref_ok:
@@ -517,7 +514,7 @@ if _HAS_CUTE_IMPORT:
                 k_den = cutlass.select_(k_act > cutlass.Int32(1), k_act, cutlass.Int32(1))
                 inv_k = f_one / cutlass.Float32(k_den)
 
-            # Load both plane hypotheses
+            # Load both plane hypotheses (d0/d1 die immediately; reloaded from L1 only inside use_geom)
             d0 = d0_t[y, col]
             nx0 = n0_t[y, col, 0]
             ny0 = n0_t[y, col, 1]
@@ -554,7 +551,6 @@ if _HAS_CUTE_IMPORT:
                     s_tk[1, slot, tidx] = init_acc_v
 
             srcg_base = srcg_t.iterator.toint()
-            sdep_base = sdep_t.iterator.toint() if cutlass.const_expr(use_geom) else cutlass.Int64(0)
 
             run_sources = cutlass.Boolean(True) if cutlass.const_expr(use_geom) else (fok0 or fok1)
             if run_sources:
@@ -596,7 +592,6 @@ if _HAS_CUTE_IMPORT:
 
                             do_h = cutlass.Boolean(True) if cutlass.const_expr(use_geom) else fok_h
                             if do_h:
-                                d_h = cutlass.select_(is_h0, d0, d1) if cutlass.const_expr(use_geom) else f_one
                                 inv_dh = cutlass.select_(is_h0, inv_d0, inv_d1)
                                 nxDh = cutlass.select_(is_h0, nxD0, nxD1)
                                 nyDh = cutlass.select_(is_h0, nyD0, nyD1)
@@ -789,6 +784,9 @@ if _HAS_CUTE_IMPORT:
                                     c_val = cutlass.select_(good, f_one - ncc, f_two)
 
                                 if cutlass.const_expr(use_geom):
+                                    d_h = d0_t[y, col] if is_h0 else d1_t[y, col]
+                                    geom_w = gpar_t[0]
+                                    geom_max = gpar_t[1]
                                     z_src = d_h * hc_w
                                     hw_ok = hc_w > f_eps7
                                     inv_hw = ptx_rcp_nr1(cutlass.select_(hw_ok, hc_w, f_eps7))
@@ -798,7 +796,7 @@ if _HAS_CUTE_IMPORT:
                                     gc = geom_max
                                     if in_bc:
                                         d_se = _bilinear_sample_cute(
-                                            sdep_base, src_base64, uc, vc, max_xi, max_yi, Ws, False, False
+                                            sdep_t.iterator.toint(), src_base64, uc, vc, max_xi, max_yi, Ws, False, False
                                         )
                                         # Deferred CTA-uniform camera reloads from L1
                                         fx_rg = srcK_t[s_idx, 0, 0]
@@ -821,10 +819,10 @@ if _HAS_CUTE_IMPORT:
                                         pb_z = Rg02 * x_sb + Rg12 * y_sb + Rg22 * z_sb
                                         zb_ok = pb_z > f_eps4
                                         inv_zb = ptx_rcp_nr1(cutlass.select_(zb_ok, pb_z, f_eps4))
-                                        ub = fx_r * (pb_x * inv_zb) + cx_r_m05
-                                        vb = fy_r * (pb_y * inv_zb) + cy_r_m05
-                                        du = ub - xx_f
-                                        dv = vb - yy_f
+                                        ub = refK_t[0, 0] * (pb_x * inv_zb) + (refK_t[0, 2] - f_half)
+                                        vb = refK_t[1, 1] * (pb_y * inv_zb) + (refK_t[1, 2] - f_half)
+                                        du = ub - cutlass.Float32(xs_t[y, col])
+                                        dv = vb - cutlass.Float32(y)
                                         rerr = ptx_sqrt_approx(du * du + dv * dv + f_eps8)
                                         g_ok = _is_finite_f32(d_se) and (d_se > f_eps4) and zb_ok and _is_finite_f32(rerr)
                                         gc = cutlass.select_(g_ok, cute.arch.fmin(rerr, geom_max), geom_max)

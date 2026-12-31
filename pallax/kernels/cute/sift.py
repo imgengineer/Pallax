@@ -35,13 +35,13 @@ from .runtime import (
 )
 
 if _HAS_CUTE_IMPORT:
-    from .runtime import slice_batch_view
+    from .runtime import ptx_red_shared_add_f32, slice_batch_view
 
     _BLUR_TX = 128
     _BLUR_MAX_SMEM_R = 64
     _DOG_TX = 128
-    _ORI_TX = 64
-    _ORI_P_TILE = 16
+    _ORI_TX = 128
+    _ORI_WARPS = 4
     _DESC_TX = 128
 
     @cute.kernel
@@ -310,6 +310,35 @@ if _HAS_CUTE_IMPORT:
             stream=stream,
         )
 
+    @cute.jit
+    def _ori_warp_top2(
+        v1: cutlass.Float32,
+        i1: cutlass.Int32,
+        v2: cutlass.Float32,
+        i2: cutlass.Int32,
+    ):
+        """Warp-wide exact Top-2 (val, idx) reduction matching jnp.argmax tie-breaking."""
+        for step in cutlass.range_constexpr(5):
+            off = 16 >> step
+            ov1 = cute.arch.shuffle_sync_bfly(v1, offset=off)
+            oi1 = cute.arch.shuffle_sync_bfly(i1, offset=off)
+            ov2 = cute.arch.shuffle_sync_bfly(v2, offset=off)
+            oi2 = cute.arch.shuffle_sync_bfly(i2, offset=off)
+            take_o = (ov1 > v1) or ((ov1 == v1) and (oi1 < i1))
+            nv1 = cutlass.select_(take_o, ov1, v1)
+            ni1 = cutlass.select_(take_o, oi1, i1)
+            # Runner-up candidates: if take_o, max(self v1, other v2); else max(self v2, other v1)
+            c1v = cutlass.select_(take_o, v1, v2)
+            c1i = cutlass.select_(take_o, i1, i2)
+            c2v = cutlass.select_(take_o, ov2, ov1)
+            c2i = cutlass.select_(take_o, oi2, oi1)
+            take_c2 = (c2v > c1v) or ((c2v == c1v) and (c2i < c1i))
+            v2 = cutlass.select_(take_c2, c2v, c1v)
+            i2 = cutlass.select_(take_c2, c2i, c1i)
+            v1 = nv1
+            i1 = ni1
+        return v1, i1, v2, i2
+
     @cute.kernel
     def _cute_sift_ori_peaks_kernel(
         g_b0: cute.Tensor,
@@ -320,12 +349,12 @@ if _HAS_CUTE_IMPORT:
         g_valid: cute.Tensor,
         batch_shape: cutlass.Constexpr[tuple],
     ):
-        """Fused zero-atomic 36-bin orientation histogram + 2x smooth + top-2 parabolic peaks.
+        """Warp-per-keypoint 36-bin orientation histogram + parallel 2x smooth + warp Top-2 peaks.
 
-        Uses SMEM staging tiles (``32 x 17`` per warp) to read ``(K, P)`` inputs 100%
-        coalesced without an HBM transpose, accumulates into bank-conflict-free
-        ``(36, 64)`` SMEM histograms, and computes the 2x circular smoothing and top-2
-        parabolic peak interpolation entirely on-chip.
+        Each 32-lane warp owns 1 keypoint (4 keypoints per 128-thread CTA): reads ``(K, P)``
+        100% coalesced along ``P`` directly from GMEM into a tiny ``(4, 36)`` SMEM histogram
+        (1.15 KB total SMEM/CTA -> 100% SM occupancy), runs parallel 2x circular smoothing
+        and warp-butterfly Top-2 parabolic peak interpolation entirely on-chip.
         """
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, bidz = cute.arch.block_idx()
@@ -340,171 +369,144 @@ if _HAS_CUTE_IMPORT:
         K = b0_t.shape[0]
         P = b0_t.shape[1]
 
+        warp = tidx >> 5
+        lane = tidx & 31
+        k_my = bidx * _ORI_WARPS + warp
+
         smem = cmem.SmemAllocator()
-        # Bank-conflict-free histograms: thread tidx always accesses stride-1 column tidx
+        # Tiny 1.15 KB SMEM per CTA (4 warps x 36 bins x 2 buffers)
         s_h0 = smem.allocate_tensor(
-            cutlass.Float32, cute.make_layout((36, _ORI_TX), stride=(_ORI_TX, 1)), byte_alignment=16
+            cutlass.Float32, cute.make_layout((_ORI_WARPS, 36), stride=(36, 1)), byte_alignment=16
         )
         s_h1 = smem.allocate_tensor(
-            cutlass.Float32, cute.make_layout((36, _ORI_TX), stride=(_ORI_TX, 1)), byte_alignment=16
+            cutlass.Float32, cute.make_layout((_ORI_WARPS, 36), stride=(36, 1)), byte_alignment=16
         )
-        # Coalesced (K, P) staging buffers for 64 keypoints x 16 samples (padded stride 17)
-        s_b0 = smem.allocate_tensor(
-            cutlass.Int32,
-            cute.make_layout((_ORI_TX, _ORI_P_TILE + 1), stride=(_ORI_P_TILE + 1, 1)),
-            byte_alignment=16,
-        )
-        s_w0 = smem.allocate_tensor(
-            cutlass.Float32,
-            cute.make_layout((_ORI_TX, _ORI_P_TILE + 1), stride=(_ORI_P_TILE + 1, 1)),
-            byte_alignment=16,
-        )
-        s_w1 = smem.allocate_tensor(
-            cutlass.Float32,
-            cute.make_layout((_ORI_TX, _ORI_P_TILE + 1), stride=(_ORI_P_TILE + 1, 1)),
-            byte_alignment=16,
-        )
-
-        # Zero per-thread 36-bin histogram
-        for b in cutlass.range_constexpr(36):
-            s_h0[b, tidx] = cutlass.Float32(0.0)
-
-        k_base = bidx * _ORI_TX
-        k_my = k_base + tidx
-        lane_p = tidx & 15
-        row_grp = tidx >> 4  # 0..3 (4 rows loaded per iteration across 64 threads)
-
-        p0 = cutlass.Int32(0)
-        while p0 < P:
-            # 64 threads cooperatively load 64 x 16 tile coalesced along P
-            gp = p0 + lane_p
-            for rr in cutlass.range_constexpr(16):
-                lk = rr * 4 + row_grp
-                gk = k_base + lk
-                if gk < K and gp < P:
-                    s_b0[lk, lane_p] = b0_t[gk, gp]
-                    s_w0[lk, lane_p] = w0_t[gk, gp]
-                    s_w1[lk, lane_p] = w1_t[gk, gp]
-                else:
-                    s_b0[lk, lane_p] = cutlass.Int32(0)
-                    s_w0[lk, lane_p] = cutlass.Float32(0.0)
-                    s_w1[lk, lane_p] = cutlass.Float32(0.0)
-            cute.arch.sync_threads()
-
-            if k_my < K:
-                p_rem = P - p0
-                n_lp = _ORI_P_TILE
-                if p_rem < _ORI_P_TILE:
-                    n_lp = p_rem
-                for lp in cutlass.range(n_lp):
-                    bv0 = s_b0[tidx, lp]
-                    wv0 = s_w0[tidx, lp]
-                    wv1 = s_w1[tidx, lp]
-                    bv1 = cutlass.select_(bv0 == cutlass.Int32(35), cutlass.Int32(0), bv0 + cutlass.Int32(1))
-                    s_h0[bv0, tidx] = s_h0[bv0, tidx] + wv0
-                    s_h0[bv1, tidx] = s_h0[bv1, tidx] + wv1
-            cute.arch.sync_threads()
-            p0 = p0 + _ORI_P_TILE
 
         if k_my < K:
+            s_h0[warp, lane] = cutlass.Float32(0.0)
+            if lane < 4:
+                s_h0[warp, lane + 32] = cutlass.Float32(0.0)
+            cute.arch.sync_warp()
+
+            h0_warp_addr = cutlass.Int32(s_h0.iterator.toint()) + warp * cutlass.Int32(36 * 4)
+            p = lane
+            while p < P:
+                bv0 = b0_t[k_my, p]
+                wv0 = w0_t[k_my, p]
+                wv1 = w1_t[k_my, p]
+                bv1 = cutlass.select_(bv0 == cutlass.Int32(35), cutlass.Int32(0), bv0 + cutlass.Int32(1))
+                ptx_red_shared_add_f32(h0_warp_addr, bv0, wv0)
+                ptx_red_shared_add_f32(h0_warp_addr, bv1, wv1)
+                p = p + 32
+            cute.arch.sync_warp()
+
             inv3 = cutlass.Float32(1.0 / 3.0)
-            # Smooth pass 1: s_h0 -> s_h1
-            for b in cutlass.range_constexpr(36):
-                bm = (b + 35) % 36
-                bp = (b + 1) % 36
-                s_h1[b, tidx] = (s_h0[bm, tidx] + s_h0[b, tidx] + s_h0[bp, tidx]) * inv3
-            # Smooth pass 2: s_h1 -> s_h0
-            for b in cutlass.range_constexpr(36):
-                bm = (b + 35) % 36
-                bp = (b + 1) % 36
-                s_h0[b, tidx] = (s_h1[bm, tidx] + s_h1[b, tidx] + s_h1[bp, tidx]) * inv3
+            # Parallel 2x circular smooth across all 32 lanes (bins 0..31 + lanes 0..3 handle 32..35)
+            bm_a = cutlass.select_(lane == 0, cutlass.Int32(35), lane - 1)
+            bp_a = lane + 1
+            s_h1[warp, lane] = (s_h0[warp, bm_a] + s_h0[warp, lane] + s_h0[warp, bp_a]) * inv3
+            if lane < 4:
+                b_hi = lane + 32
+                bp_b = cutlass.select_(b_hi == 35, cutlass.Int32(0), b_hi + 1)
+                s_h1[warp, b_hi] = (s_h0[warp, b_hi - 1] + s_h0[warp, b_hi] + s_h0[warp, bp_b]) * inv3
+            cute.arch.sync_warp()
 
-            # Top-2 local maxima (matching jnp.argmax tie-breaking: first strictly greater)
-            b_top0 = cutlass.Int32(0)
-            v_top0 = cutlass.Float32(-1.0)
-            for b in cutlass.range_constexpr(36):
-                bm = (b + 35) % 36
-                bp = (b + 1) % 36
-                hc = s_h0[b, tidx]
-                hl = s_h0[bm, tidx]
-                hr = s_h0[bp, tidx]
-                is_pk = (hc > hl) and (hc >= hr)
-                pv = cutlass.select_(is_pk, hc, cutlass.Float32(-1.0))
-                if pv > v_top0:
-                    v_top0 = pv
-                    b_top0 = cutlass.Int32(b)
+            s_h0[warp, lane] = (s_h1[warp, bm_a] + s_h1[warp, lane] + s_h1[warp, bp_a]) * inv3
+            if lane < 4:
+                b_hi = lane + 32
+                bp_b = cutlass.select_(b_hi == 35, cutlass.Int32(0), b_hi + 1)
+                s_h0[warp, b_hi] = (s_h1[warp, b_hi - 1] + s_h1[warp, b_hi] + s_h1[warp, bp_b]) * inv3
+            cute.arch.sync_warp()
 
-            b_top1 = cutlass.Int32(0)
-            v_top1 = cutlass.Float32(-1.0)
-            for b in cutlass.range_constexpr(36):
-                bm = (b + 35) % 36
-                bp = (b + 1) % 36
-                hc = s_h0[b, tidx]
-                hl = s_h0[bm, tidx]
-                hr = s_h0[bp, tidx]
-                is_pk = (hc > hl) and (hc >= hr) and (cutlass.Int32(b) != b_top0)
-                pv = cutlass.select_(is_pk, hc, cutlass.Float32(-1.0))
-                if pv > v_top1:
-                    v_top1 = pv
-                    b_top1 = cutlass.Int32(b)
+            # Parallel local-maximum detection & warp butterfly Top-2
+            neg1 = cutlass.Float32(-1.0)
+            hc_a = s_h0[warp, lane]
+            is_pk_a = (hc_a > s_h0[warp, bm_a]) and (hc_a >= s_h0[warp, bp_a])
+            v1 = cutlass.select_(is_pk_a, hc_a, neg1)
+            i1 = lane
+            v2 = neg1
+            i2 = cutlass.Int32(0)
 
-            # Parabolic peak interpolation for top0 and top1
-            two_pi_36 = cutlass.Float32(2.0 * math.pi / 36.0)
-            pi_f = cutlass.Float32(math.pi)
-            two_pi = cutlass.Float32(2.0 * math.pi)
+            if lane < 4:
+                b_hi = lane + 32
+                bp_b = cutlass.select_(b_hi == 35, cutlass.Int32(0), b_hi + 1)
+                hc_b = s_h0[warp, b_hi]
+                is_pk_b = (hc_b > s_h0[warp, b_hi - 1]) and (hc_b >= s_h0[warp, bp_b])
+                pv_b = cutlass.select_(is_pk_b, hc_b, neg1)
+                if pv_b > v1:
+                    v2 = v1
+                    i2 = i1
+                    v1 = pv_b
+                    i1 = b_hi
+                elif pv_b > v2:
+                    v2 = pv_b
+                    i2 = b_hi
 
-            # Peak 0
-            bm0 = cutlass.select_(b_top0 == cutlass.Int32(0), cutlass.Int32(35), b_top0 - cutlass.Int32(1))
-            bp0 = cutlass.select_(b_top0 == cutlass.Int32(35), cutlass.Int32(0), b_top0 + cutlass.Int32(1))
-            hl0 = s_h0[bm0, tidx]
-            hc0 = s_h0[b_top0, tidx]
-            hr0 = s_h0[bp0, tidx]
-            den0 = hl0 - cutlass.Float32(2.0) * hc0 + hr0
-            ok_d0 = cute.math.absf(den0) > cutlass.Float32(1e-9)
-            d0 = cutlass.select_(
-                ok_d0,
-                cutlass.Float32(0.5) * (hl0 - hr0) / cutlass.select_(ok_d0, den0, cutlass.Float32(1.0)),
-                cutlass.Float32(0.0),
-            )
-            d0 = cute.arch.fmax(cutlass.Float32(-0.5), cute.arch.fmin(cutlass.Float32(0.5), d0))
-            pos0 = cutlass.Float32(b_top0) + d0
-            if pos0 < cutlass.Float32(0.0):
-                pos0 = pos0 + cutlass.Float32(36.0)
-            elif pos0 >= cutlass.Float32(36.0):
-                pos0 = pos0 - cutlass.Float32(36.0)
-            ang0 = pos0 * two_pi_36
-            ori0 = cutlass.select_(ang0 > pi_f, ang0 - two_pi, ang0)
+            v_top0, b_top0, v_top1, b_top1 = _ori_warp_top2(v1, i1, v2, i2)
 
-            # Peak 1
-            bm1 = cutlass.select_(b_top1 == cutlass.Int32(0), cutlass.Int32(35), b_top1 - cutlass.Int32(1))
-            bp1 = cutlass.select_(b_top1 == cutlass.Int32(35), cutlass.Int32(0), b_top1 + cutlass.Int32(1))
-            hl1 = s_h0[bm1, tidx]
-            hc1 = s_h0[b_top1, tidx]
-            hr1 = s_h0[bp1, tidx]
-            den1 = hl1 - cutlass.Float32(2.0) * hc1 + hr1
-            ok_d1 = cute.math.absf(den1) > cutlass.Float32(1e-9)
-            d1 = cutlass.select_(
-                ok_d1,
-                cutlass.Float32(0.5) * (hl1 - hr1) / cutlass.select_(ok_d1, den1, cutlass.Float32(1.0)),
-                cutlass.Float32(0.0),
-            )
-            d1 = cute.arch.fmax(cutlass.Float32(-0.5), cute.arch.fmin(cutlass.Float32(0.5), d1))
-            pos1 = cutlass.Float32(b_top1) + d1
-            if pos1 < cutlass.Float32(0.0):
-                pos1 = pos1 + cutlass.Float32(36.0)
-            elif pos1 >= cutlass.Float32(36.0):
-                pos1 = pos1 - cutlass.Float32(36.0)
-            ang1 = pos1 * two_pi_36
-            ori1 = cutlass.select_(ang1 > pi_f, ang1 - two_pi, ang1)
+            if lane == 0:
+                # Match jnp.argmax fallback (bin 0) if no positive peak exists
+                if v_top0 < cutlass.Float32(0.0):
+                    b_top0 = cutlass.Int32(0)
+                if v_top1 < cutlass.Float32(0.0):
+                    b_top1 = cutlass.Int32(0)
 
-            ok_in = ok_t[k_my] != cutlass.Uint8(0)
-            ok0 = ok_in and (v_top0 > cutlass.Float32(0.0))
-            ok1 = ok0 and (v_top1 >= cutlass.Float32(0.8) * v_top0)
+                two_pi_36 = cutlass.Float32(2.0 * math.pi / 36.0)
+                pi_f = cutlass.Float32(math.pi)
+                two_pi = cutlass.Float32(2.0 * math.pi)
 
-            oris_t[k_my, 0] = ori0
-            oris_t[k_my, 1] = ori1
-            valid_t[k_my, 0] = cutlass.select_(ok0, cutlass.Uint8(1), cutlass.Uint8(0))
-            valid_t[k_my, 1] = cutlass.select_(ok1, cutlass.Uint8(1), cutlass.Uint8(0))
+                # Peak 0 parabolic interpolation
+                bm0 = cutlass.select_(b_top0 == cutlass.Int32(0), cutlass.Int32(35), b_top0 - cutlass.Int32(1))
+                bp0 = cutlass.select_(b_top0 == cutlass.Int32(35), cutlass.Int32(0), b_top0 + cutlass.Int32(1))
+                hl0 = s_h0[warp, bm0]
+                hc0 = s_h0[warp, b_top0]
+                hr0 = s_h0[warp, bp0]
+                den0 = hl0 - cutlass.Float32(2.0) * hc0 + hr0
+                ok_d0 = cute.math.absf(den0) > cutlass.Float32(1e-9)
+                d0 = cutlass.select_(
+                    ok_d0,
+                    cutlass.Float32(0.5) * (hl0 - hr0) / cutlass.select_(ok_d0, den0, cutlass.Float32(1.0)),
+                    cutlass.Float32(0.0),
+                )
+                d0 = cute.arch.fmax(cutlass.Float32(-0.5), cute.arch.fmin(cutlass.Float32(0.5), d0))
+                pos0 = cutlass.Float32(b_top0) + d0
+                if pos0 < cutlass.Float32(0.0):
+                    pos0 = pos0 + cutlass.Float32(36.0)
+                elif pos0 >= cutlass.Float32(36.0):
+                    pos0 = pos0 - cutlass.Float32(36.0)
+                ang0 = pos0 * two_pi_36
+                ori0 = cutlass.select_(ang0 > pi_f, ang0 - two_pi, ang0)
+
+                # Peak 1 parabolic interpolation
+                bm1 = cutlass.select_(b_top1 == cutlass.Int32(0), cutlass.Int32(35), b_top1 - cutlass.Int32(1))
+                bp1 = cutlass.select_(b_top1 == cutlass.Int32(35), cutlass.Int32(0), b_top1 + cutlass.Int32(1))
+                hl1 = s_h0[warp, bm1]
+                hc1 = s_h0[warp, b_top1]
+                hr1 = s_h0[warp, bp1]
+                den1 = hl1 - cutlass.Float32(2.0) * hc1 + hr1
+                ok_d1 = cute.math.absf(den1) > cutlass.Float32(1e-9)
+                d1 = cutlass.select_(
+                    ok_d1,
+                    cutlass.Float32(0.5) * (hl1 - hr1) / cutlass.select_(ok_d1, den1, cutlass.Float32(1.0)),
+                    cutlass.Float32(0.0),
+                )
+                d1 = cute.arch.fmax(cutlass.Float32(-0.5), cute.arch.fmin(cutlass.Float32(0.5), d1))
+                pos1 = cutlass.Float32(b_top1) + d1
+                if pos1 < cutlass.Float32(0.0):
+                    pos1 = pos1 + cutlass.Float32(36.0)
+                elif pos1 >= cutlass.Float32(36.0):
+                    pos1 = pos1 - cutlass.Float32(36.0)
+                ang1 = pos1 * two_pi_36
+                ori1 = cutlass.select_(ang1 > pi_f, ang1 - two_pi, ang1)
+
+                ok_in = ok_t[k_my] != cutlass.Uint8(0)
+                ok0 = ok_in and (v_top0 > cutlass.Float32(0.0))
+                ok1 = ok0 and (v_top1 >= cutlass.Float32(0.8) * v_top0)
+
+                oris_t[k_my, 0] = ori0
+                oris_t[k_my, 1] = ori1
+                valid_t[k_my, 0] = cutlass.select_(ok0, cutlass.Uint8(1), cutlass.Uint8(0))
+                valid_t[k_my, 1] = cutlass.select_(ok1, cutlass.Uint8(1), cutlass.Uint8(0))
 
     @cute.jit
     def _cute_sift_ori_peaks_launch(
@@ -519,7 +521,7 @@ if _HAS_CUTE_IMPORT:
         batch_shape = batch_shape_from_tensor(g_oris, 2)
         n_batch = batch_size_from_shape(batch_shape)
         K = g_oris.shape[-2]
-        grid_x = (K + _ORI_TX - 1) // _ORI_TX
+        grid_x = (K + _ORI_WARPS - 1) // _ORI_WARPS
         _cute_sift_ori_peaks_kernel(
             g_b0, g_w0, g_w1, g_ok, g_oris, g_valid, batch_shape
         ).launch(

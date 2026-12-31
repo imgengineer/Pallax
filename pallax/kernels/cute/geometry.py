@@ -42,20 +42,6 @@ if _HAS_CUTE_IMPORT:
     _CORR_TX = 128  # 4 warps = 4 pixels per CTA
 
     @cute.jit
-    def _block_sum_128(val: cutlass.Float32, s_buf: cute.Tensor, tidx: cutlass.Int32) -> cutlass.Float32:
-        """128-thread block sum reduction using warp shuffles + 4-float SMEM buffer."""
-        wsum = cute.arch.warp_reduction_sum(val)
-        lane = tidx & 31
-        warp = tidx >> 5
-        if lane == 0:
-            s_buf[warp] = wsum
-        cute.arch.sync_threads()
-        total = cutlass.Float32(0.0)
-        if tidx == 0:
-            total = s_buf[0] + s_buf[1] + s_buf[2] + s_buf[3]
-        return total
-
-    @cute.jit
     def _warp_top2_reduce(
         v1: cutlass.Float32,
         i1: cutlass.Int32,
@@ -106,7 +92,9 @@ if _HAS_CUTE_IMPORT:
         eps = cutlass.Float32(1e-24)
 
         smem = cmem.SmemAllocator()
-        s_red = smem.allocate_tensor(cutlass.Float32, cute.make_layout((_MSAC_WARPS,)), byte_alignment=16)
+        s_red = smem.allocate_tensor(
+            cutlass.Float32, cute.make_layout((_SAMPSON_BH, _MSAC_WARPS), stride=(_MSAC_WARPS, 1)), byte_alignment=16
+        )
 
         # Load up to 4 candidate 3x3 F matrices into registers
         h_idx0 = h0
@@ -193,21 +181,23 @@ if _HAS_CUTE_IMPORT:
 
             idx = idx + _MSAC_TX
 
-        t0 = _block_sum_128(acc0, s_red, tidx)
-        if tidx == 0 and h0 < H:
-            out[h0] = t0
+        # Single-barrier parallel reduction across all 4 hypotheses
+        lane = tidx & 31
+        warp = tidx >> 5
+        w0 = cute.arch.warp_reduction_sum(acc0)
+        w1 = cute.arch.warp_reduction_sum(acc1)
+        w2 = cute.arch.warp_reduction_sum(acc2)
+        w3 = cute.arch.warp_reduction_sum(acc3)
+        if lane == 0:
+            s_red[0, warp] = w0
+            s_red[1, warp] = w1
+            s_red[2, warp] = w2
+            s_red[3, warp] = w3
         cute.arch.sync_threads()
-        t1 = _block_sum_128(acc1, s_red, tidx)
-        if tidx == 0 and h0 + 1 < H:
-            out[h0 + 1] = t1
-        cute.arch.sync_threads()
-        t2 = _block_sum_128(acc2, s_red, tidx)
-        if tidx == 0 and h0 + 2 < H:
-            out[h0 + 2] = t2
-        cute.arch.sync_threads()
-        t3 = _block_sum_128(acc3, s_red, tidx)
-        if tidx == 0 and h0 + 3 < H:
-            out[h0 + 3] = t3
+        if tidx < _SAMPSON_BH:
+            h_out = h0 + tidx
+            if h_out < H:
+                out[h_out] = s_red[tidx, 0] + s_red[tidx, 1] + s_red[tidx, 2] + s_red[tidx, 3]
 
     @cute.jit
     def _cute_sampson_msac_launch(
@@ -296,7 +286,9 @@ if _HAS_CUTE_IMPORT:
         half = cutlass.Float32(0.5)
 
         smem = cmem.SmemAllocator()
-        s_red = smem.allocate_tensor(cutlass.Float32, cute.make_layout((_MSAC_WARPS,)), byte_alignment=16)
+        s_red = smem.allocate_tensor(
+            cutlass.Float32, cute.make_layout((_HOMOG_BH, _MSAC_WARPS), stride=(_MSAC_WARPS, 1)), byte_alignment=16
+        )
 
         h_idx0 = h0
         h_idx1 = cutlass.select_(h0 + 1 < H, h0 + 1, H - 1)
@@ -356,12 +348,19 @@ if _HAS_CUTE_IMPORT:
 
             idx = idx + _MSAC_TX
 
-        t0 = _block_sum_128(acc0, s_red, tidx)
-        if tidx == 0 and h0 < H:
-            out[h0] = cutlass.select_(ok0, t0, max_cost)
+        lane = tidx & 31
+        warp = tidx >> 5
+        w0 = cute.arch.warp_reduction_sum(acc0)
+        w1 = cute.arch.warp_reduction_sum(acc1)
+        if lane == 0:
+            s_red[0, warp] = w0
+            s_red[1, warp] = w1
         cute.arch.sync_threads()
-        t1 = _block_sum_128(acc1, s_red, tidx)
-        if tidx == 0 and h0 + 1 < H:
+        if tidx == 0 and h0 < H:
+            t0 = s_red[0, 0] + s_red[0, 1] + s_red[0, 2] + s_red[0, 3]
+            out[h0] = cutlass.select_(ok0, t0, max_cost)
+        if tidx == 1 and h0 + 1 < H:
+            t1 = s_red[1, 0] + s_red[1, 1] + s_red[1, 2] + s_red[1, 3]
             out[h0 + 1] = cutlass.select_(ok1, t1, max_cost)
 
     @cute.jit
@@ -397,7 +396,7 @@ if _HAS_CUTE_IMPORT:
         g_v2: cute.Tensor,
         batch_shape: cutlass.Constexpr[tuple],
     ):
-        """Fused single-pass 4-row-blocked coalesced row Top-2 kernel with on-chip warp reduction."""
+        """Fused single-pass 4-row-blocked coalesced row Top-2 kernel with 2-way ILP and warp reduction."""
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, bidz = cute.arch.block_idx()
 
@@ -424,7 +423,67 @@ if _HAS_CUTE_IMPORT:
         v1_3, i1_3, v2_3 = neg_inf, cutlass.Int32(0), neg_inf
 
         col = tidx
-        while col < C:
+        # 2-way unrolled coalesced column sweep (doubles outstanding LDG MLP on HBM)
+        while col + _MATCH_TX < C:
+            col_b = col + _MATCH_TX
+            cs_a, cb_a = cs_t[col], cb_t[col]
+            cs_b, cb_b = cs_t[col_b], cb_t[col_b]
+            s0a = cutlass.Float32(sim[r_idx0, col])
+            s1a = cutlass.Float32(sim[r_idx1, col])
+            s2a = cutlass.Float32(sim[r_idx2, col])
+            s3a = cutlass.Float32(sim[r_idx3, col])
+            s0b = cutlass.Float32(sim[r_idx0, col_b])
+            s1b = cutlass.Float32(sim[r_idx1, col_b])
+            s2b = cutlass.Float32(sim[r_idx2, col_b])
+            s3b = cutlass.Float32(sim[r_idx3, col_b])
+
+            x0 = s0a * cs_a + cb_a
+            gt0 = x0 > v1_0
+            v2_0 = cutlass.select_(gt0, v1_0, cute.arch.fmax(x0, v2_0))
+            v1_0 = cutlass.select_(gt0, x0, v1_0)
+            i1_0 = cutlass.select_(gt0, col, i1_0)
+            x0b = s0b * cs_b + cb_b
+            gt0b = x0b > v1_0
+            v2_0 = cutlass.select_(gt0b, v1_0, cute.arch.fmax(x0b, v2_0))
+            v1_0 = cutlass.select_(gt0b, x0b, v1_0)
+            i1_0 = cutlass.select_(gt0b, col_b, i1_0)
+
+            x1 = s1a * cs_a + cb_a
+            gt1 = x1 > v1_1
+            v2_1 = cutlass.select_(gt1, v1_1, cute.arch.fmax(x1, v2_1))
+            v1_1 = cutlass.select_(gt1, x1, v1_1)
+            i1_1 = cutlass.select_(gt1, col, i1_1)
+            x1b = s1b * cs_b + cb_b
+            gt1b = x1b > v1_1
+            v2_1 = cutlass.select_(gt1b, v1_1, cute.arch.fmax(x1b, v2_1))
+            v1_1 = cutlass.select_(gt1b, x1b, v1_1)
+            i1_1 = cutlass.select_(gt1b, col_b, i1_1)
+
+            x2 = s2a * cs_a + cb_a
+            gt2 = x2 > v1_2
+            v2_2 = cutlass.select_(gt2, v1_2, cute.arch.fmax(x2, v2_2))
+            v1_2 = cutlass.select_(gt2, x2, v1_2)
+            i1_2 = cutlass.select_(gt2, col, i1_2)
+            x2b = s2b * cs_b + cb_b
+            gt2b = x2b > v1_2
+            v2_2 = cutlass.select_(gt2b, v1_2, cute.arch.fmax(x2b, v2_2))
+            v1_2 = cutlass.select_(gt2b, x2b, v1_2)
+            i1_2 = cutlass.select_(gt2b, col_b, i1_2)
+
+            x3 = s3a * cs_a + cb_a
+            gt3 = x3 > v1_3
+            v2_3 = cutlass.select_(gt3, v1_3, cute.arch.fmax(x3, v2_3))
+            v1_3 = cutlass.select_(gt3, x3, v1_3)
+            i1_3 = cutlass.select_(gt3, col, i1_3)
+            x3b = s3b * cs_b + cb_b
+            gt3b = x3b > v1_3
+            v2_3 = cutlass.select_(gt3b, v1_3, cute.arch.fmax(x3b, v2_3))
+            v1_3 = cutlass.select_(gt3b, x3b, v1_3)
+            i1_3 = cutlass.select_(gt3b, col_b, i1_3)
+
+            col = col + (2 * _MATCH_TX)
+
+        if col < C:
             cs = cs_t[col]
             cb = cb_t[col]
 
@@ -451,8 +510,6 @@ if _HAS_CUTE_IMPORT:
             v2_3 = cutlass.select_(gt3, v1_3, cute.arch.fmax(x3, v2_3))
             v1_3 = cutlass.select_(gt3, x3, v1_3)
             i1_3 = cutlass.select_(gt3, col, i1_3)
-
-            col = col + _MATCH_TX
 
         # Warp-level + 4-warp SMEM Top-2 reduction for all 4 rows
         smem = cmem.SmemAllocator()
@@ -542,7 +599,7 @@ if _HAS_CUTE_IMPORT:
         batch_shape: cutlass.Constexpr[tuple],
         splits: cutlass.Constexpr[int],
     ):
-        """Split-Row multi-CTA coalesced column argmax kernel."""
+        """Split-Row multi-CTA 4-way unrolled coalesced column argmax kernel."""
         tidx, _, _ = cute.arch.thread_idx()
         bidx, bidy, bidz = cute.arch.block_idx()
 
@@ -567,6 +624,29 @@ if _HAS_CUTE_IMPORT:
             best_v = cutlass.Float32(-1e9)
             best_i = cutlass.Int32(0)
             r = r_start
+            # 4-way unrolled row sweep (4 outstanding coalesced LDG loads per step!)
+            while r + 3 < r_end:
+                s0 = cutlass.Float32(sim[r, col])
+                s1 = cutlass.Float32(sim[r + 1, col])
+                s2 = cutlass.Float32(sim[r + 2, col])
+                s3 = cutlass.Float32(sim[r + 3, col])
+                x0 = s0 * rs_t[r] + rb_t[r]
+                if x0 > best_v:
+                    best_v = x0
+                    best_i = r
+                x1 = s1 * rs_t[r + 1] + rb_t[r + 1]
+                if x1 > best_v:
+                    best_v = x1
+                    best_i = r + 1
+                x2 = s2 * rs_t[r + 2] + rb_t[r + 2]
+                if x2 > best_v:
+                    best_v = x2
+                    best_i = r + 2
+                x3 = s3 * rs_t[r + 3] + rb_t[r + 3]
+                if x3 > best_v:
+                    best_v = x3
+                    best_i = r + 3
+                r = r + 4
             while r < r_end:
                 x = cutlass.Float32(sim[r, col]) * rs_t[r] + rb_t[r]
                 if x > best_v:
@@ -633,7 +713,9 @@ if _HAS_CUTE_IMPORT:
         k3, k4, k5, k6 = cam[8], cam[9], cam[10], cam[11]
 
         smem = cmem.SmemAllocator()
-        s_red = smem.allocate_tensor(cutlass.Float32, cute.make_layout((_MSAC_WARPS,)), byte_alignment=16)
+        s_red = smem.allocate_tensor(
+            cutlass.Float32, cute.make_layout((_PNP_BH, _MSAC_WARPS), stride=(_MSAC_WARPS, 1)), byte_alignment=16
+        )
 
         h_idx0 = h0
         h_idx1 = cutlass.select_(h0 + 1 < H, h0 + 1, H - 1)
@@ -710,13 +792,18 @@ if _HAS_CUTE_IMPORT:
 
             idx = idx + _MSAC_TX
 
-        t0 = _block_sum_128(acc0, s_red, tidx)
-        if tidx == 0 and h0 < H:
-            out[h0] = t0
+        lane = tidx & 31
+        warp = tidx >> 5
+        w0 = cute.arch.warp_reduction_sum(acc0)
+        w1 = cute.arch.warp_reduction_sum(acc1)
+        if lane == 0:
+            s_red[0, warp] = w0
+            s_red[1, warp] = w1
         cute.arch.sync_threads()
-        t1 = _block_sum_128(acc1, s_red, tidx)
-        if tidx == 0 and h0 + 1 < H:
-            out[h0 + 1] = t1
+        if tidx < _PNP_BH:
+            h_out = h0 + tidx
+            if h_out < H:
+                out[h_out] = s_red[tidx, 0] + s_red[tidx, 1] + s_red[tidx, 2] + s_red[tidx, 3]
 
     @cute.jit
     def _cute_pnp_msac_launch(
@@ -812,6 +899,18 @@ if _HAS_CUTE_IMPORT:
             w10 = ly * hx
             w11 = ly * lx
 
+            # Preload f0[b, y, x, :] * (1/sqrt(C)) into registers once per pixel (zero f0_scaled HBM copy & 16-36x fewer f0 L1 loads!)
+            inv_sqrt_c = cutlass.Float32(1.0 / math.sqrt(float(C)))
+            n_chunks = (C + 31) // 32
+            if cutlass.const_expr(C <= 512):
+                r_f0 = cute.make_rmem_tensor(cute.make_layout((n_chunks,)), cutlass.Float32)
+                for ck in cutlass.range_constexpr(n_chunks):
+                    c_i = lane + ck * 32
+                    if cutlass.const_expr((ck + 1) * 32 <= C):
+                        r_f0[ck] = f0[b, y, x, c_i] * inv_sqrt_c
+                    else:
+                        r_f0[ck] = f0[b, y, x, c_i] * inv_sqrt_c if c_i < C else cutlass.Float32(0.0)
+
             # Row 0 (oy = -r)
             yy0 = y0 - local_radius
             y_ok0 = (yy0 >= 0) and (yy0 < H)
@@ -819,16 +918,25 @@ if _HAS_CUTE_IMPORT:
             for ox_i in cutlass.range_constexpr(side_p1):
                 xx = x0 + ox_i - local_radius
                 in_b = y_ok0 and (xx >= 0) and (xx < W)
-                xxc = cutlass.select_(xx < 0, cutlass.Int32(0), cutlass.select_(xx >= W, cutlass.Int32(W - 1), xx))
-                acc = cutlass.Float32(0.0)
+                dot = cutlass.Float32(0.0)
                 if in_b:
-                    c = lane
-                    while c < C:
-                        acc = acc + f0[b, y, x, c] * f1[b, yy0c, xxc, c]
-                        c = c + 32
-                dot = cute.arch.warp_reduction_sum(acc)
+                    acc = cutlass.Float32(0.0)
+                    if cutlass.const_expr(C <= 512):
+                        for ck in cutlass.range_constexpr(n_chunks):
+                            c_i = lane + ck * 32
+                            if cutlass.const_expr((ck + 1) * 32 <= C):
+                                acc = acc + r_f0[ck] * f1[b, yy0c, xx, c_i]
+                            else:
+                                if c_i < C:
+                                    acc = acc + r_f0[ck] * f1[b, yy0c, xx, c_i]
+                    else:
+                        c = lane
+                        while c < C:
+                            acc = acc + (f0[b, y, x, c] * inv_sqrt_c) * f1[b, yy0c, xx, c]
+                            c = c + 32
+                    dot = cute.arch.warp_reduction_sum(acc)
                 if lane == 0:
-                    s_prev[w_local, ox_i] = cutlass.select_(in_b, dot, cutlass.Float32(0.0))
+                    s_prev[w_local, ox_i] = dot
 
             # Sweep remaining rows dy = 0..side-1
             for dy_i in cutlass.range_constexpr(side):
@@ -838,16 +946,25 @@ if _HAS_CUTE_IMPORT:
                 for ox_i in cutlass.range_constexpr(side_p1):
                     xx = x0 + ox_i - local_radius
                     in_b = y_ok and (xx >= 0) and (xx < W)
-                    xxc = cutlass.select_(xx < 0, cutlass.Int32(0), cutlass.select_(xx >= W, cutlass.Int32(W - 1), xx))
-                    acc = cutlass.Float32(0.0)
+                    dot = cutlass.Float32(0.0)
                     if in_b:
-                        c = lane
-                        while c < C:
-                            acc = acc + f0[b, y, x, c] * f1[b, yyc, xxc, c]
-                            c = c + 32
-                    dot = cute.arch.warp_reduction_sum(acc)
+                        acc = cutlass.Float32(0.0)
+                        if cutlass.const_expr(C <= 512):
+                            for ck in cutlass.range_constexpr(n_chunks):
+                                c_i = lane + ck * 32
+                                if cutlass.const_expr((ck + 1) * 32 <= C):
+                                    acc = acc + r_f0[ck] * f1[b, yyc, xx, c_i]
+                                else:
+                                    if c_i < C:
+                                        acc = acc + r_f0[ck] * f1[b, yyc, xx, c_i]
+                        else:
+                            c = lane
+                            while c < C:
+                                acc = acc + (f0[b, y, x, c] * inv_sqrt_c) * f1[b, yyc, xx, c]
+                                c = c + 32
+                        dot = cute.arch.warp_reduction_sum(acc)
                     if lane == 0:
-                        s_curr[w_local, ox_i] = cutlass.select_(in_b, dot, cutlass.Float32(0.0))
+                        s_curr[w_local, ox_i] = dot
 
                 if lane == 0:
                     row_base = dy_i * side
@@ -976,14 +1093,14 @@ def cute_homography_msac_scores(
     x2h = jnp.concatenate([x2, ones], axis=-1)
 
     def _score_h(Hm):
-        Hx1 = x1h @ Hm.T
+        Hx1 = jnp.matmul(x1h, Hm.T, precision=jax.lax.Precision.HIGHEST)
         Hx1_xy = Hx1[:, :2] / jnp.where(jnp.abs(Hx1[:, 2:3]) > 1e-9, Hx1[:, 2:3], 1e-9)
         err_fwd = jnp.sum((Hx1_xy - x2) ** 2, axis=-1)
         det = jnp.linalg.det(Hm)
         det_ok = jnp.isfinite(det) & (jnp.abs(det) > 1e-12)
         H_safe = jnp.where(det_ok, Hm, jnp.eye(3, dtype=Hm.dtype))
         H_inv = jnp.linalg.inv(H_safe)
-        Hix2 = x2h @ H_inv.T
+        Hix2 = jnp.matmul(x2h, H_inv.T, precision=jax.lax.Precision.HIGHEST)
         Hix2_xy = Hix2[:, :2] / jnp.where(jnp.abs(Hix2[:, 2:3]) > 1e-9, Hix2[:, 2:3], 1e-9)
         err_bwd = jnp.sum((Hix2_xy - x1) ** 2, axis=-1)
         err = jnp.where(det_ok, 0.5 * (err_fwd + err_bwd), 1e12)
@@ -1104,7 +1221,7 @@ def cute_match_descriptors_top2(
             )
             nn12, top1, top2 = _cute_row_top2(sim, v2_s, v2_b)
             if cross_check:
-                splits = 8 if B1 >= 512 else (4 if B1 >= 16 else 1)
+                splits = 16 if B1 >= 2048 else (8 if B1 >= 512 else (4 if B1 >= 16 else 1))
                 nn21_raw, _ = _cute_col_argmax_val_split(sim, v1_s, v1_b, splits=splits)
                 nn21 = jnp.where(valid2, nn21_raw, jnp.int32(0))
             else:
@@ -1196,10 +1313,6 @@ def cute_local_correlation_nhwc(
     side_p1 = 2 * r + 2
     K = side * side
 
-    f0_scaled = f0_bhwc.astype(jnp.float32) * jnp.float32(1.0 / math.sqrt(float(C)))
-    f1_f = f1_bhwc.astype(jnp.float32)
-    warp_f = warp_bhw2.astype(jnp.float32)
-
     want_custom = (
         ((B * H * W >= 4096) if use_mosaic_kernel is None else bool(use_mosaic_kernel))
         and not _is_ad_tracing(f0_bhwc, f1_bhwc, warp_bhw2)
@@ -1217,10 +1330,13 @@ def cute_local_correlation_nhwc(
             _cute_local_corr_nhwc_launch,
             output_shape_dtype=jax.ShapeDtypeStruct((B, H, W, K), jnp.float32),
             local_radius=r,
-        )(f0_scaled, f1_f, warp_f)
+        )(f0_bhwc, f1_bhwc, warp_bhw2)
         return out_nhwc if nhwc else jnp.transpose(out_nhwc, (0, 3, 1, 2))
 
     # Exact factorized XLA fallback
+    f0_scaled = f0_bhwc.astype(jnp.float32) * jnp.float32(1.0 / math.sqrt(float(C)))
+    f1_f = f1_bhwc.astype(jnp.float32)
+    warp_f = warp_bhw2.astype(jnp.float32)
     px = (warp_f[..., 0] + jnp.float32(1.0)) * jnp.float32(float(W) * 0.5) - jnp.float32(0.5)
     py = (warp_f[..., 1] + jnp.float32(1.0)) * jnp.float32(float(H) * 0.5) - jnp.float32(0.5)
     px_c = jnp.clip(px, float(-r - 2), float(W + r + 1))

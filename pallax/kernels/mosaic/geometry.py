@@ -272,6 +272,131 @@ def mosaic_homography_msac_scores(
     return jax.vmap(_score_h)(Hs)
 
 
+def _mosaic_col_argmax_val_split_lane(
+    sim: jnp.ndarray,
+    row_scale: jnp.ndarray,
+    row_bias: jnp.ndarray,
+    splits: int = 8,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Split-Row multi-CTA 4-way unrolled Lane column-wise ``(argmax, max)`` over ``sim (R, C)``."""
+    from .runtime import (
+        LANE_COMPILER_PARAMS,
+        REF_RO,
+        REF_WO,
+        extract_splat_scalar,
+        inline_mgpu,
+        ptx_fma_f32,
+    )
+
+    R, C = sim.shape
+    is_f16 = sim.dtype == jnp.float16
+    rows_per_s = (R + splits - 1) // splits
+    grid_x = (C + 127) // 128
+
+    def _col_lane_kern(sim_r, rs_r, rb_r, pi_r, pv_r):
+        sp_ax = jax.lax.axis_index("sp")
+        ct_ax = jax.lax.axis_index("ct")
+
+        @inline_mgpu(
+            arg_types=(
+                REF_RO, REF_RO, REF_RO, REF_WO, REF_WO,
+                plgpu.Layout.WG_SPLAT, plgpu.Layout.WG_SPLAT,
+            ),
+            return_type=(),
+        )
+        def _body(ctx, sim_g, rs_g, rb_g, pi_g, pv_g, sp_fa, ct_fa):
+            del ctx
+            from jaxlib.mlir import ir
+            from jaxlib.mlir.dialects import arith, gpu, memref as memref_d, scf
+
+            i32 = ir.IntegerType.get_signless(32)
+            idx_t = ir.IndexType.get()
+            f32 = ir.F32Type.get()
+
+            def ci(v):
+                return arith.constant(i32, v)
+
+            def cx(v):
+                return arith.constant(idx_t, v)
+
+            def cf(v):
+                return arith.constant(f32, float(v))
+
+            def _load_sim(r_idx, c_idx):
+                val = memref_d.load(sim_g, [r_idx, c_idx])
+                return arith.extf(f32, val) if is_f16 else val
+
+            tid = arith.index_cast(i32, gpu.thread_id(gpu.Dimension.x))
+            sp = extract_splat_scalar(sp_fa)
+            ct = extract_splat_scalar(ct_fa)
+            col = arith.addi(arith.muli(ct, ci(128)), tid)
+
+            if_c = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, col, ci(C)), [], has_else=False)
+            with ir.InsertionPoint(if_c.then_block):
+                col_idx = arith.index_cast(idx_t, col)
+                r_start = arith.muli(sp, ci(rows_per_s))
+                r_end = arith.minsi(arith.addi(r_start, ci(rows_per_s)), ci(R))
+                r_len = arith.maxsi(ci(0), arith.subi(r_end, r_start))
+                n_r4 = arith.shrsi(r_len, ci(2))
+                r_tail_start = arith.addi(r_start, arith.shli(n_r4, ci(2)))
+
+                bv0 = cf(-1e9)
+                bi0 = ci(0)
+                lp4 = scf.ForOp(cx(0), arith.index_cast(idx_t, n_r4), cx(1), [bv0, bi0])
+                with ir.InsertionPoint(lp4.body):
+                    bv, bi = list(lp4.inner_iter_args)
+                    r0 = arith.addi(r_start, arith.shli(arith.index_cast(i32, lp4.induction_variable), ci(2)))
+                    r_is = [arith.addi(r0, ci(k)) for k in range(4)]
+                    r_idxs = [arith.index_cast(idx_t, rv) for rv in r_is]
+                    # Issue all 4 coalesced loads up front for maximum HBM MLP
+                    svs = [_load_sim(ri, col_idx) for ri in r_idxs]
+                    rss = [memref_d.load(rs_g, [ri]) for ri in r_idxs]
+                    rbs = [memref_d.load(rb_g, [ri]) for ri in r_idxs]
+                    for k in range(4):
+                        xk = ptx_fma_f32(svs[k], rss[k], rbs[k])
+                        gt = arith.cmpf(arith.CmpFPredicate.OGT, xk, bv)
+                        bv = arith.select(gt, xk, bv)
+                        bi = arith.select(gt, r_is[k], bi)
+                    scf.yield_([bv, bi])
+
+                bv, bi = list(lp4.results)
+                lp_t = scf.ForOp(
+                    arith.index_cast(idx_t, r_tail_start),
+                    arith.index_cast(idx_t, r_end),
+                    cx(1),
+                    [bv, bi],
+                )
+                with ir.InsertionPoint(lp_t.body):
+                    cbv, cbi = list(lp_t.inner_iter_args)
+                    ri = lp_t.induction_variable
+                    r_i32 = arith.index_cast(i32, ri)
+                    x = ptx_fma_f32(_load_sim(ri, col_idx), memref_d.load(rs_g, [ri]), memref_d.load(rb_g, [ri]))
+                    gt = arith.cmpf(arith.CmpFPredicate.OGT, x, cbv)
+                    scf.yield_([arith.select(gt, x, cbv), arith.select(gt, r_i32, cbi)])
+
+                fv, fi = list(lp_t.results)
+                sp_idx = arith.index_cast(idx_t, sp)
+                memref_d.store(fi, pi_g, [sp_idx, col_idx])
+                memref_d.store(fv, pv_g, [sp_idx, col_idx])
+                scf.yield_([])
+
+        _body(sim_r, rs_r, rb_r, pi_r, pv_r, sp_ax, ct_ax)
+
+    pi, pv = plgpu.kernel(
+        _col_lane_kern,
+        out_type=(
+            jax.ShapeDtypeStruct((splits, C), jnp.int32),
+            jax.ShapeDtypeStruct((splits, C), jnp.float32),
+        ),
+        grid=(splits, grid_x),
+        grid_names=("sp", "ct"),
+        compiler_params=LANE_COMPILER_PARAMS,
+    )(sim, row_scale, row_bias)
+    cols = jnp.arange(C, dtype=jnp.int32)
+    best_sp = jnp.argmax(pv, axis=0)
+    return pi[best_sp, cols], pv[best_sp, cols]
+
+
 def _mosaic_col_argmax_val_split(
     sim: jnp.ndarray,
     row_scale: jnp.ndarray,
@@ -279,6 +404,11 @@ def _mosaic_col_argmax_val_split(
     splits: int = 8,
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
     """Split-Row multi-CTA coalesced column-wise ``(argmax, max)`` over ``sim (R, C)``."""
+    from .runtime import has_inline_mgpu
+
+    if has_inline_mgpu():
+        return _mosaic_col_argmax_val_split_lane(sim, row_scale, row_bias, splits=splits)
+
     R, C = sim.shape
     rows_per_s = R // splits
     n_c = C // 128
@@ -331,12 +461,229 @@ def _mosaic_col_argmax_split(
     return idx
 
 
+def _mosaic_row_top2_lane(
+    sim: jnp.ndarray,
+    col_scale: jnp.ndarray,
+    col_bias: jnp.ndarray,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Single-pass Lane 4-row-blocked row Top-2 with 2-way ILP and warp-butterfly reduction (zero HBM scratch)."""
+    from .runtime import (
+        LANE_COMPILER_PARAMS,
+        REF_RO,
+        REF_RW,
+        REF_WO,
+        extract_splat_scalar,
+        inline_mgpu,
+        ptx_fma_f32,
+        ptx_max_f32,
+        ptx_shfl_bfly_f32,
+        ptx_shfl_bfly_i32,
+        ptx_syncthreads,
+    )
+
+    R, C = sim.shape
+    is_f16 = sim.dtype == jnp.float16
+    B_R = 4
+    n_rb = (R + B_R - 1) // B_R
+    n_pairs = C // 256
+    rem_start = n_pairs * 256
+
+    def _row_top2_kern(sim_r, cs_r, cb_r, o_i1_r, o_v1_r, o_v2_r, s_v1_r, s_i1_r, s_v2_r):
+        rb_ax = jax.lax.axis_index("rb")
+
+        @inline_mgpu(
+            arg_types=(
+                REF_RO, REF_RO, REF_RO, REF_WO, REF_WO, REF_WO,
+                REF_RW, REF_RW, REF_RW,
+                plgpu.Layout.WG_SPLAT,
+            ),
+            return_type=(),
+        )
+        def _body(ctx, sim_g, cs_g, cb_g, o_i1_g, o_v1_g, o_v2_g, s_v1, s_i1, s_v2, rb_fa):
+            del ctx
+            from jaxlib.mlir import ir
+            from jaxlib.mlir.dialects import arith, gpu, memref as memref_d, scf
+
+            i32 = ir.IntegerType.get_signless(32)
+            idx_t = ir.IndexType.get()
+            f32 = ir.F32Type.get()
+
+            def ci(v):
+                return arith.constant(i32, v)
+
+            def cx(v):
+                return arith.constant(idx_t, v)
+
+            def cf(v):
+                return arith.constant(f32, v)
+
+            def _load_sim(r_idx, c_idx):
+                val = memref_d.load(sim_g, [r_idx, c_idx])
+                return arith.extf(f32, val) if is_f16 else val
+
+            def _upd(v1, i1, v2, x, c_i32):
+                gt = arith.cmpf(arith.CmpFPredicate.OGT, x, v1)
+                nv2 = arith.select(gt, v1, ptx_max_f32(x, v2))
+                nv1 = arith.select(gt, x, v1)
+                ni1 = arith.select(gt, c_i32, i1)
+                return nv1, ni1, nv2
+
+            tid_idx = gpu.thread_id(gpu.Dimension.x)
+            tid = arith.index_cast(i32, tid_idx)
+            rb_v = extract_splat_scalar(rb_fa)
+            r0 = arith.muli(rb_v, ci(B_R))
+            R_m1 = ci(R - 1)
+            r_idxs = [
+                arith.index_cast(idx_t, arith.minsi(arith.addi(r0, ci(k)), R_m1))
+                for k in range(B_R)
+            ]
+
+            neg_inf = cf(-1e9)
+            z0 = ci(0)
+            init_carry = [neg_inf, z0, neg_inf] * B_R
+
+            if n_pairs > 0:
+                lp = scf.ForOp(cx(0), cx(n_pairs), cx(1), init_carry)
+                with ir.InsertionPoint(lp.body):
+                    t_i32 = arith.index_cast(i32, lp.induction_variable)
+                    col_a = arith.addi(arith.muli(t_i32, ci(256)), tid)
+                    col_b = arith.addi(col_a, ci(128))
+                    ca_idx = arith.index_cast(idx_t, col_a)
+                    cb_idx = arith.index_cast(idx_t, col_b)
+                    cs_a = memref_d.load(cs_g, [ca_idx])
+                    cb_a = memref_d.load(cb_g, [ca_idx])
+                    cs_b = memref_d.load(cs_g, [cb_idx])
+                    cb_b = memref_d.load(cb_g, [cb_idx])
+
+                    # Issue all 8 coalesced LDG loads up front to double memory-level parallelism
+                    sa = [_load_sim(r_idxs[k], ca_idx) for k in range(B_R)]
+                    sb = [_load_sim(r_idxs[k], cb_idx) for k in range(B_R)]
+
+                    cur = list(lp.inner_iter_args)
+                    nxt = []
+                    for k in range(B_R):
+                        v1, i1, v2 = cur[3 * k], cur[3 * k + 1], cur[3 * k + 2]
+                        xa = ptx_fma_f32(sa[k], cs_a, cb_a)
+                        v1, i1, v2 = _upd(v1, i1, v2, xa, col_a)
+                        xb = ptx_fma_f32(sb[k], cs_b, cb_b)
+                        v1, i1, v2 = _upd(v1, i1, v2, xb, col_b)
+                        nxt.extend([v1, i1, v2])
+                    scf.yield_(nxt)
+                cur = list(lp.results)
+            else:
+                cur = init_carry
+
+            # Handle remaining tail (< 256 cols)
+            for tail_off in (0, 128):
+                if rem_start + tail_off < C:
+                    col_t = arith.addi(ci(rem_start + tail_off), tid)
+                    in_c = arith.cmpi(arith.CmpIPredicate.slt, col_t, ci(C))
+                    if_c = scf.IfOp(in_c, [f32, i32, f32] * B_R, has_else=True)
+                    with ir.InsertionPoint(if_c.then_block):
+                        ct_idx = arith.index_cast(idx_t, col_t)
+                        cs_t = memref_d.load(cs_g, [ct_idx])
+                        cb_t = memref_d.load(cb_g, [ct_idx])
+                        st = [_load_sim(r_idxs[k], ct_idx) for k in range(B_R)]
+                        nxt = []
+                        for k in range(B_R):
+                            v1, i1, v2 = cur[3 * k], cur[3 * k + 1], cur[3 * k + 2]
+                            xt = ptx_fma_f32(st[k], cs_t, cb_t)
+                            v1, i1, v2 = _upd(v1, i1, v2, xt, col_t)
+                            nxt.extend([v1, i1, v2])
+                        scf.yield_(nxt)
+                    with ir.InsertionPoint(if_c.else_block):
+                        scf.yield_(cur)
+                    cur = list(if_c.results)
+
+            # On-chip warp butterfly Top-2 + 4-warp SMEM reduction (192 bytes SMEM, 1 barrier)
+            lane = arith.andi(tid, ci(31))
+            warp_idx = arith.index_cast(idx_t, arith.shrsi(tid, ci(5)))
+            is_l0 = arith.cmpi(arith.CmpIPredicate.eq, lane, ci(0))
+
+            for k in range(B_R):
+                v1, i1, v2 = cur[3 * k], cur[3 * k + 1], cur[3 * k + 2]
+                for off in (16, 8, 4, 2, 1):
+                    off_c = ci(off)
+                    ov1 = ptx_shfl_bfly_f32(v1, off_c)
+                    oi1 = ptx_shfl_bfly_i32(i1, off_c)
+                    ov2 = ptx_shfl_bfly_f32(v2, off_c)
+                    gt_o = arith.cmpf(arith.CmpFPredicate.OGT, ov1, v1)
+                    eq_o = arith.cmpf(arith.CmpFPredicate.OEQ, ov1, v1)
+                    lt_i = arith.cmpi(arith.CmpIPredicate.slt, oi1, i1)
+                    take_o = arith.ori(gt_o, arith.andi(eq_o, lt_i))
+                    nv1 = arith.select(take_o, ov1, v1)
+                    ni1 = arith.select(take_o, oi1, i1)
+                    nv2 = arith.select(take_o, ptx_max_f32(ov2, v1), ptx_max_f32(v2, ov1))
+                    v1, i1, v2 = nv1, ni1, nv2
+                if_l0 = scf.IfOp(is_l0, [], has_else=False)
+                with ir.InsertionPoint(if_l0.then_block):
+                    k_idx = cx(k)
+                    memref_d.store(v1, s_v1, [k_idx, warp_idx])
+                    memref_d.store(i1, s_i1, [k_idx, warp_idx])
+                    memref_d.store(v2, s_v2, [k_idx, warp_idx])
+                    scf.yield_([])
+
+            ptx_syncthreads()
+
+            if_out = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tid, ci(B_R)), [], has_else=False)
+            with ir.InsertionPoint(if_out.then_block):
+                row_out = arith.addi(r0, tid)
+                if_in = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, row_out, ci(R)), [], has_else=False)
+                with ir.InsertionPoint(if_in.then_block):
+                    bv1 = memref_d.load(s_v1, [tid_idx, cx(0)])
+                    bi1 = memref_d.load(s_i1, [tid_idx, cx(0)])
+                    bv2 = memref_d.load(s_v2, [tid_idx, cx(0)])
+                    for w in (1, 2, 3):
+                        w_idx = cx(w)
+                        ov1 = memref_d.load(s_v1, [tid_idx, w_idx])
+                        oi1 = memref_d.load(s_i1, [tid_idx, w_idx])
+                        ov2 = memref_d.load(s_v2, [tid_idx, w_idx])
+                        gt_o = arith.cmpf(arith.CmpFPredicate.OGT, ov1, bv1)
+                        eq_o = arith.cmpf(arith.CmpFPredicate.OEQ, ov1, bv1)
+                        lt_i = arith.cmpi(arith.CmpIPredicate.slt, oi1, bi1)
+                        take_o = arith.ori(gt_o, arith.andi(eq_o, lt_i))
+                        nbv1 = arith.select(take_o, ov1, bv1)
+                        nbi1 = arith.select(take_o, oi1, bi1)
+                        bv2 = arith.select(take_o, ptx_max_f32(ov2, bv1), ptx_max_f32(bv2, ov1))
+                        bv1, bi1 = nbv1, nbi1
+                    ro_idx = arith.index_cast(idx_t, row_out)
+                    memref_d.store(bi1, o_i1_g, [ro_idx])
+                    memref_d.store(bv1, o_v1_g, [ro_idx])
+                    memref_d.store(bv2, o_v2_g, [ro_idx])
+                    scf.yield_([])
+                scf.yield_([])
+
+        _body(sim_r, cs_r, cb_r, o_i1_r, o_v1_r, o_v2_r, s_v1_r, s_i1_r, s_v2_r, rb_ax)
+
+    return plgpu.kernel(
+        _row_top2_kern,
+        out_type=(
+            jax.ShapeDtypeStruct((R,), jnp.int32),
+            jax.ShapeDtypeStruct((R,), jnp.float32),
+            jax.ShapeDtypeStruct((R,), jnp.float32),
+        ),
+        scratch_types=(
+            plgpu.SMEM((B_R, 4), jnp.float32),
+            plgpu.SMEM((B_R, 4), jnp.int32),
+            plgpu.SMEM((B_R, 4), jnp.float32),
+        ),
+        grid=(n_rb,),
+        grid_names=("rb",),
+        compiler_params=LANE_COMPILER_PARAMS,
+    )(sim, col_scale, col_bias)
+
+
 def _mosaic_row_top2_coalesced(
     sim: jnp.ndarray,
     col_scale: jnp.ndarray,
     col_bias: jnp.ndarray,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Zero-transpose 4-row-blocked coalesced row-wise Top-2 ``(idx1, val1, val2)`` over ``sim (R, C)``."""
+    from .runtime import has_inline_mgpu
+
+    if has_inline_mgpu():
+        return _mosaic_row_top2_lane(sim, col_scale, col_bias)
+
     R, C = sim.shape
     B_R = 4
     n_rb = R // B_R
@@ -442,10 +789,13 @@ def mosaic_match_descriptors_top2(
         and (B2 % 128 == 0)
     ):
         tier = get_mosaic_gpu_arch_tier()
+        # Use TMA/WGMMA/tcgen05 fused TensorCore matching on Hopper & Blackwell; on Ampere/Ada
+        # cuBLAS F16_F16_F32 GEMM + Lane warp-butterfly Top-2 is ~1.9x faster than plgpu.mma.
         if (
             (use_fp16_tc or (desc1.dtype == jnp.float16 and desc2.dtype == jnp.float16))
             and D >= 64
             and (D % 64 == 0)
+            and tier in ("hopper", "blackwell_tcgen05", "blackwell_sm120")
             and _tier_has_tensorcore_ops(tier)
         ):
             return mosaic_match_descriptors_top2_tensorcore(
@@ -504,7 +854,7 @@ def mosaic_match_descriptors_top2(
             )
             nn12, top1, top2 = _mosaic_row_top2_coalesced(sim, v2_s, v2_b)
             if cross_check:
-                splits = 8 if B1 >= 512 else 4
+                splits = 16 if B1 >= 2048 else (8 if B1 >= 512 else 4)
                 nn21_raw = _mosaic_col_argmax_split(sim, v1_s, v1_b, splits=splits)
                 nn21 = jnp.where(valid2, nn21_raw, jnp.int32(0))
             else:
@@ -722,11 +1072,7 @@ def mosaic_local_correlation_nhwc(
     side = 2 * r + 1
     side_p1 = 2 * r + 2
     K = side * side
-
-    # Pre-scale with TRUE channel count C before any channel padding
-    f0_scaled = f0_bhwc.astype(jnp.float32) * jnp.float32(1.0 / math.sqrt(float(C)))
-    f1_f = f1_bhwc.astype(jnp.float32)
-    warp_f = warp_bhw2.astype(jnp.float32)
+    inv_sqrt_c = 1.0 / math.sqrt(float(C))
 
     want_mosaic = (
         backend == "mosaic"
@@ -742,16 +1088,227 @@ def mosaic_local_correlation_nhwc(
         and 1 <= r <= 4
         and C >= 64
     ):
-        f0_p, _ = _pad_last_zero_multiple(f0_scaled, 128)
-        f1_p, _ = _pad_last_zero_multiple(f1_f, 128)
-        C_pad = f0_p.shape[-1]
-        n_ctiles = C_pad // 128
+        from .runtime import (
+            LANE_COMPILER_PARAMS,
+            REF_RO,
+            REF_WO,
+            extract_splat_scalar,
+            has_inline_mgpu,
+            inline_mgpu,
+            ptx_fma_f32,
+            ptx_max_f32,
+            ptx_min_f32,
+            ptx_shfl_bfly_f32,
+        )
+
         half_w = float(W) * 0.5
         half_h = float(H) * 0.5
         px_lo = float(-r - 2)
         px_hi = float(W + r + 1)
         py_lo = float(-r - 2)
         py_hi = float(H + r + 1)
+
+        if has_inline_mgpu():
+            # Zero-pad, zero-SMEM, warp-per-pixel Lane kernel with fused 1/sqrt(C) + f0 register cache!
+            total_pix = B * H * W
+            grid_x = (total_pix + 3) // 4
+            preload_f0 = C <= 512
+            n_chunks = (C + 31) // 32
+
+            def _corr_lane_kern(f0_r, f1_r, w_r, out_r):
+                bx_ax = jax.lax.axis_index("bx")
+
+                @inline_mgpu(
+                    arg_types=(REF_RO, REF_RO, REF_RO, REF_WO, plgpu.Layout.WG_SPLAT),
+                    return_type=(),
+                )
+                def _body(ctx, f0_g, f1_g, w_g, out_g, bx_fa):
+                    del ctx
+                    from jaxlib.mlir import ir
+                    from jaxlib.mlir.dialects import arith, gpu, memref as memref_d, scf
+
+                    i32 = ir.IntegerType.get_signless(32)
+                    idx_t = ir.IndexType.get()
+                    f32 = ir.F32Type.get()
+
+                    def ci(v):
+                        return arith.constant(i32, v)
+
+                    def cx(v):
+                        return arith.constant(idx_t, v)
+
+                    def cf(v):
+                        return arith.constant(f32, float(v))
+
+                    tid = arith.index_cast(i32, gpu.thread_id(gpu.Dimension.x))
+                    lane = arith.andi(tid, ci(31))
+                    w_local = arith.shrsi(tid, ci(5))
+                    bx_v = extract_splat_scalar(bx_fa)
+                    pix = arith.addi(arith.muli(bx_v, ci(4)), w_local)
+
+                    # Warp-uniform guard: all 32 lanes of a warp share the same pix
+                    if_p = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, pix, ci(total_pix)), [], has_else=False)
+                    with ir.InsertionPoint(if_p.then_block):
+                        hw_i = ci(H * W)
+                        W_i = ci(W)
+                        H_i = ci(H)
+                        b_i32 = arith.divsi(pix, hw_i)
+                        rem = arith.subi(pix, arith.muli(b_i32, hw_i))
+                        y_i32 = arith.divsi(rem, W_i)
+                        x_i32 = arith.subi(rem, arith.muli(y_i32, W_i))
+                        b_idx = arith.index_cast(idx_t, b_i32)
+                        y_idx = arith.index_cast(idx_t, y_i32)
+                        x_idx = arith.index_cast(idx_t, x_i32)
+
+                        wx = memref_d.load(w_g, [b_idx, y_idx, x_idx, cx(0)])
+                        wy = memref_d.load(w_g, [b_idx, y_idx, x_idx, cx(1)])
+                        f1_c = cf(1.0)
+                        f05_c = cf(0.5)
+                        px = arith.subf(arith.mulf(arith.addf(wx, f1_c), cf(half_w)), f05_c)
+                        py = arith.subf(arith.mulf(arith.addf(wy, f1_c), cf(half_h)), f05_c)
+                        px_c = ptx_max_f32(cf(px_lo), ptx_min_f32(cf(px_hi), px))
+                        py_c = ptx_max_f32(cf(py_lo), ptx_min_f32(cf(py_hi), py))
+                        tx0 = arith.fptosi(i32, px_c)
+                        x0 = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OLT, px_c, arith.sitofp(f32, tx0)),
+                            arith.subi(tx0, ci(1)),
+                            tx0,
+                        )
+                        ty0 = arith.fptosi(i32, py_c)
+                        y0 = arith.select(
+                            arith.cmpf(arith.CmpFPredicate.OLT, py_c, arith.sitofp(f32, ty0)),
+                            arith.subi(ty0, ci(1)),
+                            ty0,
+                        )
+                        lx = arith.subf(px_c, arith.sitofp(f32, x0))
+                        ly = arith.subf(py_c, arith.sitofp(f32, y0))
+                        hx = arith.subf(f1_c, lx)
+                        hy = arith.subf(f1_c, ly)
+                        w00 = arith.mulf(hy, hx)
+                        w01 = arith.mulf(hy, lx)
+                        w10 = arith.mulf(ly, hx)
+                        w11 = arith.mulf(ly, lx)
+
+                        scale_c = cf(inv_sqrt_c)
+                        f0_c = cf(0.0)
+                        f0_regs = []
+                        c_idxs = []
+                        c_valids = []
+                        if preload_f0:
+                            for ck in range(n_chunks):
+                                c_v = arith.addi(lane, ci(ck * 32))
+                                c_i = arith.index_cast(idx_t, c_v)
+                                c_idxs.append(c_i)
+                                if (ck + 1) * 32 <= C:
+                                    c_valids.append(None)
+                                    f0_regs.append(
+                                        arith.mulf(memref_d.load(f0_g, [b_idx, y_idx, x_idx, c_i]), scale_c)
+                                    )
+                                else:
+                                    ok_c = arith.cmpi(arith.CmpIPredicate.slt, c_v, ci(C))
+                                    c_valids.append(ok_c)
+                                    if_ck = scf.IfOp(ok_c, [f32], has_else=True)
+                                    with ir.InsertionPoint(if_ck.then_block):
+                                        scf.yield_(
+                                            [arith.mulf(memref_d.load(f0_g, [b_idx, y_idx, x_idx, c_i]), scale_c)]
+                                        )
+                                    with ir.InsertionPoint(if_ck.else_block):
+                                        scf.yield_([f0_c])
+                                    f0_regs.append(if_ck.results[0])
+
+                        is_l0 = arith.cmpi(arith.CmpIPredicate.eq, lane, ci(0))
+
+                        def _eval_row(yy_i32):
+                            y_ok = arith.andi(
+                                arith.cmpi(arith.CmpIPredicate.sge, yy_i32, ci(0)),
+                                arith.cmpi(arith.CmpIPredicate.slt, yy_i32, H_i),
+                            )
+                            yyc_idx = arith.index_cast(
+                                idx_t, arith.maxsi(ci(0), arith.minsi(yy_i32, ci(H - 1)))
+                            )
+                            row_vals = []
+                            for ox_i in range(side_p1):
+                                xx = arith.addi(x0, ci(ox_i - r))
+                                in_b = arith.andi(
+                                    y_ok,
+                                    arith.andi(
+                                        arith.cmpi(arith.CmpIPredicate.sge, xx, ci(0)),
+                                        arith.cmpi(arith.CmpIPredicate.slt, xx, W_i),
+                                    ),
+                                )
+                                # Warp-uniform branch: skips all f1 loads + shuffles on OOB offsets!
+                                if_in = scf.IfOp(in_b, [f32], has_else=True)
+                                with ir.InsertionPoint(if_in.then_block):
+                                    xxc_idx = arith.index_cast(idx_t, xx)
+                                    acc = f0_c
+                                    if preload_f0:
+                                        for ck in range(n_chunks):
+                                            if c_valids[ck] is None:
+                                                v1 = memref_d.load(f1_g, [b_idx, yyc_idx, xxc_idx, c_idxs[ck]])
+                                                acc = ptx_fma_f32(f0_regs[ck], v1, acc)
+                                            else:
+                                                if_c = scf.IfOp(c_valids[ck], [f32], has_else=True)
+                                                with ir.InsertionPoint(if_c.then_block):
+                                                    v1 = memref_d.load(f1_g, [b_idx, yyc_idx, xxc_idx, c_idxs[ck]])
+                                                    scf.yield_([ptx_fma_f32(f0_regs[ck], v1, acc)])
+                                                with ir.InsertionPoint(if_c.else_block):
+                                                    scf.yield_([acc])
+                                                acc = if_c.results[0]
+                                    else:
+                                        c_lp = scf.ForOp(
+                                            arith.index_cast(idx_t, lane), cx(C), cx(32), [f0_c]
+                                        )
+                                        with ir.InsertionPoint(c_lp.body):
+                                            ci_v = c_lp.induction_variable
+                                            v0 = arith.mulf(memref_d.load(f0_g, [b_idx, y_idx, x_idx, ci_v]), scale_c)
+                                            v1 = memref_d.load(f1_g, [b_idx, yyc_idx, xxc_idx, ci_v])
+                                            scf.yield_([ptx_fma_f32(v0, v1, c_lp.inner_iter_args[0])])
+                                        acc = c_lp.results[0]
+                                    for off in (16, 8, 4, 2, 1):
+                                        acc = arith.addf(acc, ptx_shfl_bfly_f32(acc, ci(off)))
+                                    scf.yield_([acc])
+                                with ir.InsertionPoint(if_in.else_block):
+                                    scf.yield_([f0_c])
+                                row_vals.append(if_in.results[0])
+                            return row_vals
+
+                        prev_row = _eval_row(arith.subi(y0, ci(r)))
+                        for dy_i in range(side):
+                            curr_row = _eval_row(arith.addi(y0, ci(dy_i + 1 - r)))
+                            if_w = scf.IfOp(is_l0, [], has_else=False)
+                            with ir.InsertionPoint(if_w.then_block):
+                                row_base = dy_i * side
+                                for dx_i in range(side):
+                                    val = ptx_fma_f32(
+                                        w00,
+                                        prev_row[dx_i],
+                                        ptx_fma_f32(
+                                            w01,
+                                            prev_row[dx_i + 1],
+                                            ptx_fma_f32(w10, curr_row[dx_i], arith.mulf(w11, curr_row[dx_i + 1])),
+                                        ),
+                                    )
+                                    memref_d.store(val, out_g, [b_idx, y_idx, x_idx, cx(row_base + dx_i)])
+                                scf.yield_([])
+                            prev_row = curr_row
+                        scf.yield_([])
+
+                _body(f0_r, f1_r, w_r, out_r, bx_ax)
+
+            out_nhwc = plgpu.kernel(
+                _corr_lane_kern,
+                out_type=jax.ShapeDtypeStruct((B, H, W, K), jnp.float32),
+                grid=(grid_x,),
+                grid_names=("bx",),
+                compiler_params=LANE_COMPILER_PARAMS,
+            )(f0_bhwc, f1_bhwc, warp_bhw2)
+            return out_nhwc if nhwc else jnp.transpose(out_nhwc, (0, 3, 1, 2))
+
+        f0_scaled = f0_bhwc * jnp.float32(inv_sqrt_c)
+        f0_p, _ = _pad_last_zero_multiple(f0_scaled, 128)
+        f1_p, _ = _pad_last_zero_multiple(f1_bhwc, 128)
+        C_pad = f0_p.shape[-1]
+        n_ctiles = C_pad // 128
 
         def corr_kern(f0_g, f1_g, w_g, out_g):
             b = jax.lax.axis_index("b")
@@ -815,10 +1372,13 @@ def mosaic_local_correlation_nhwc(
             out_type=jax.ShapeDtypeStruct((B, H, W, K), jnp.float32),
             grid=(B, H, W),
             grid_names=("b", "y", "x"),
-        )(f0_p, f1_p, warp_f)
+        )(f0_p, f1_p, warp_bhw2)
         return out_nhwc if nhwc else jnp.transpose(out_nhwc, (0, 3, 1, 2))
 
     # Factorized XLA fallback: 1 gather of f1 per (oy, ox) in [-r, r+1] instead of 4 per offset!
+    f0_scaled = f0_bhwc.astype(jnp.float32) * jnp.float32(inv_sqrt_c)
+    f1_f = f1_bhwc.astype(jnp.float32)
+    warp_f = warp_bhw2.astype(jnp.float32)
     px = (warp_f[..., 0] + jnp.float32(1.0)) * jnp.float32(float(W) * 0.5) - jnp.float32(0.5)
     py = (warp_f[..., 1] + jnp.float32(1.0)) * jnp.float32(float(H) * 0.5) - jnp.float32(0.5)
     px_c = jnp.clip(px, float(-r - 2), float(W + r + 1))

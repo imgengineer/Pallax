@@ -537,4 +537,120 @@ def ptx_bilinear_from_b64(quad_i64, wx, wy):
     )
 
 
+def ptx_plane_b64_ptr(g_ir, base_off_i64):
+    """Hoist 8-byte-aligned source-plane GMEM pointer once per source view (``sm_75+``)."""
+    i64 = _mlir_ir.IntegerType.get_signless(64)
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    return _mlir_llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [base_off_i64],
+        [-2147483648],
+        i64,
+        _mlir_llvm.GEPNoWrapFlags.none,
+    )
 
+
+def ptx_ld_global_nc_b64_pred_ptr(plane_ptr, pix_off_i32, pred_i1):
+    """Predicated 64-bit ``@p ld.global.nc.v2.u32`` from a hoisted source-plane pointer (``sm_75+``)."""
+    from jaxlib.mlir.dialects import arith as _mlir_arith
+
+    i32 = _mlir_ir.IntegerType.get_signless(32)
+    i64 = _mlir_ir.IntegerType.get_signless(64)
+    g_ptr = _mlir_llvm.getelementptr(
+        plane_ptr.type,
+        plane_ptr,
+        [_mlir_arith.extsi(i64, pix_off_i32)],
+        [-2147483648],
+        i64,
+        _mlir_llvm.GEPNoWrapFlags.none,
+    )
+    pred_i32 = _mlir_arith.extui(i32, pred_i1)
+    return _mlir_llvm.inline_asm(
+        i64,
+        [g_ptr, pred_i32],
+        "{ .reg .pred p; .reg .u32 p0, p1; "
+        "mov.u32 p0, 0; mov.u32 p1, 0; "
+        "setp.ne.u32 p, $2, 0; "
+        "@p ld.global.nc.v2.u32 {p0, p1}, [$1]; "
+        "mov.b64 $0, {p0, p1}; }",
+        "=l,l,r",
+        has_side_effects=False,
+    )
+
+
+def ptx_unpack_f16x2_as_f32(packed_i32):
+    """Fused unpack of both FP16 halves of ``packed_i32`` into ``(lo_f32, hi_f32)`` (``sm_75+``)."""
+    f32 = _mlir_ir.F32Type.get()
+    res_ty = _mlir_llvm.StructType.get_literal([f32, f32])
+    pair = _mlir_llvm.inline_asm(
+        res_ty,
+        [packed_i32],
+        "{ .reg .b16 h0, h1; mov.b32 {h0, h1}, $2; cvt.f32.f16 $0, h0; cvt.f32.f16 $1, h1; }",
+        "=f,=f,r",
+        has_side_effects=False,
+    )
+    return (
+        _mlir_llvm.extractvalue(f32, pair, [0]),
+        _mlir_llvm.extractvalue(f32, pair, [1]),
+    )
+
+
+def ptx_shfl_bfly_f32(val_f32, offset_i32):
+    """Warp butterfly shuffle ``shfl.sync.bfly.b32`` on FP32 (``sm_75+``)."""
+    f32 = _mlir_ir.F32Type.get()
+    return _mlir_llvm.inline_asm(
+        f32,
+        [val_f32, offset_i32],
+        "shfl.sync.bfly.b32 $0, $1, $2, 0x1f, 0xffffffff;",
+        "=f,f,r",
+        has_side_effects=False,
+    )
+
+
+def ptx_shfl_bfly_i32(val_i32, offset_i32):
+    """Warp butterfly shuffle ``shfl.sync.bfly.b32`` on Int32 (``sm_75+``)."""
+    i32 = _mlir_ir.IntegerType.get_signless(32)
+    return _mlir_llvm.inline_asm(
+        i32,
+        [val_i32, offset_i32],
+        "shfl.sync.bfly.b32 $0, $1, $2, 0x1f, 0xffffffff;",
+        "=r,r,r",
+        has_side_effects=False,
+    )
+
+
+def ptx_syncthreads():
+    """CTA barrier ``bar.sync 0;`` (``sm_75+``)."""
+    from jaxlib.mlir.dialects import gpu as _mlir_gpu
+
+    _mlir_gpu.barrier()
+
+
+def ptx_syncwarp():
+    """Full-mask warp barrier ``bar.warp.sync 0xffffffff;`` with memory fence (``sm_75+``)."""
+    from jaxlib.mlir.dialects import arith as _mlir_arith, nvvm as _mlir_nvvm
+
+    i32 = _mlir_ir.IntegerType.get_signless(32)
+    _mlir_nvvm.bar_warp_sync(_mlir_arith.constant(i32, -1))
+
+
+def ptx_red_shared_add_f32(smem_ir, elem_off_i32, val_f32):
+    """Atomic FP32 shared-memory reduction ``red.shared.add.f32`` (``sm_75+``)."""
+    f32 = _mlir_ir.F32Type.get()
+    s_base = mgpu.utils.memref_ptr(smem_ir)
+    s_ptr = _mlir_llvm.getelementptr(
+        s_base.type,
+        s_base,
+        [elem_off_i32],
+        [-2147483648],
+        f32,
+        _mlir_llvm.GEPNoWrapFlags.none,
+    )
+    _mlir_llvm.inline_asm(
+        None,
+        [s_ptr, val_f32],
+        "red.shared.add.f32 [$0], $1;",
+        "l,f,~{memory}",
+        has_side_effects=True,
+    )

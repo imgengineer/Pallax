@@ -312,6 +312,21 @@ if _HAS_CUTE_IMPORT:
             has_side_effects=False,
         )
 
+    @cute.jit
+    def ptx_red_shared_add_f32(
+        smem_base_i32: cutlass.Int32,
+        elem_idx: cutlass.Int32,
+        val: cutlass.Float32,
+    ):
+        """Atomic FP32 shared-memory reduction ``red.shared.add.f32``."""
+        addr = smem_base_i32 + elem_idx * cutlass.Int32(4)
+        cute.arch.inline_ptx(
+            "red.shared.add.f32 [$0], $1;",
+            write_only_types=[],
+            read_only_args=[addr, val],
+            has_side_effects=True,
+        )
+
 
 @lru_cache(maxsize=1)
 def has_cute_dsl() -> bool:
