@@ -173,7 +173,10 @@ def _multiscale_schedule(H: int, W: int, cfg: MVSConfig) -> Tuple[bool, int, int
     num_iters = max(1, int(cfg.num_iterations))
     use_coarse = bool(cfg.multiscale and max(H, W) >= 240 and num_iters >= 3)
     coarse_iters = max(3, num_iters - 1) if use_coarse else 0
-    fine_iters = max(2, num_iters - 2) if use_coarse else num_iters
+    if use_coarse and max(H, W) >= 1200:
+        fine_iters = max(1, num_iters - 3)
+    else:
+        fine_iters = max(2, num_iters - 2) if use_coarse else num_iters
     return use_coarse, coarse_iters, fine_iters
 
 

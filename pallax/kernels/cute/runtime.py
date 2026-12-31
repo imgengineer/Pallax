@@ -233,6 +233,39 @@ if _HAS_CUTE_IMPORT:
         )
 
     @cute.jit
+    def ptx_ld_global_nc_v4_u32(base_addr: cutlass.Int64, u32_off: cutlass.Int64):
+        """128-bit coalesced read-only ``ld.global.nc.v4.u32`` returning ``(w0, w1, w2, w3)``."""
+        addr = base_addr + u32_off * cutlass.Int64(4)
+        return cute.arch.inline_ptx(
+            "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
+            write_only_types=[cutlass.Uint32, cutlass.Uint32, cutlass.Uint32, cutlass.Uint32],
+            read_only_args=[addr],
+            has_side_effects=False,
+        )
+
+    @cute.jit
+    def ptx_mma_m16n8k16_f16_f32(
+        a0: cutlass.Uint32,
+        a1: cutlass.Uint32,
+        a2: cutlass.Uint32,
+        a3: cutlass.Uint32,
+        b0: cutlass.Uint32,
+        b1: cutlass.Uint32,
+        c0: cutlass.Float32,
+        c1: cutlass.Float32,
+        c2: cutlass.Float32,
+        c3: cutlass.Float32,
+    ):
+        """Ampere+ Tensor Core ``mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32``."""
+        return cute.arch.inline_ptx(
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
+            write_only_types=[cutlass.Float32, cutlass.Float32, cutlass.Float32, cutlass.Float32],
+            read_only_args=[a0, a1, a2, a3, b0, b1, c0, c1, c2, c3],
+            has_side_effects=False,
+        )
+
+    @cute.jit
     def ptx_ld_global_nc_f16x4_bilinear(
         base_addr: cutlass.Int64,
         quad_off: cutlass.Int64,

@@ -1650,6 +1650,13 @@ def mosaic_local_correlation_nhwc(
         py_lo = float(-r - 2)
         py_hi = float(H + r + 1)
 
+        if has_tma_mosaic_gpu() and C <= 512:
+            from .blackwell import mosaic_tma_local_correlation_nhwc
+
+            return mosaic_tma_local_correlation_nhwc(
+                f0_bhwc, f1_bhwc, warp_bhw2, r, nhwc=nhwc
+            )
+
         if has_inline_mgpu():
             # Zero-pad, zero-SMEM, warp-per-pixel Lane kernel with 128-bit vec4 loads (C % 128 == 0),
             # 4-register lane-captured row cache, and parallel coalesced warp stores!

@@ -17,8 +17,13 @@ from .geometry import (
     cute_homography_msac_scores,
     cute_local_correlation_nhwc,
     cute_match_descriptors_top2,
+    cute_match_descriptors_top2_tensorcore,
     cute_pnp_msac_scores,
     cute_sampson_msac_scores,
+)
+from .linalg import (
+    cute_ldlt_solve_batched_f64,
+    cute_ldlt_solve_f64,
 )
 from .mvs import (
     cute_mvs_eval_cost_pair,
@@ -52,8 +57,11 @@ __all__ = [
     "cute_caspar_tiled_schur_precond",
     "cute_dog_extrema_3d",
     "cute_homography_msac_scores",
+    "cute_ldlt_solve_batched_f64",
+    "cute_ldlt_solve_f64",
     "cute_local_correlation_nhwc",
     "cute_match_descriptors_top2",
+    "cute_match_descriptors_top2_tensorcore",
     "cute_mvs_eval_cost_pair",
     "cute_mvs_precompute_ref_bilateral",
     "cute_mvs_propagate_planes_8nb",

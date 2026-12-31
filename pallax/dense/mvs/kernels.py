@@ -1071,6 +1071,48 @@ def _patchmatch_solve_view_core(
     return best_d[:, :W], best_n[:, :W, :], best_c[:, :W]
 
 
+def _joint_bilateral_upsample_dn(
+    dc: jnp.ndarray,
+    nc: jnp.ndarray,
+    gc: jnp.ndarray,
+    gf: jnp.ndarray,
+    d_min_s: jnp.ndarray,
+    d_max_s: jnp.ndarray,
+    sigma_guide: float = 0.08,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Edge-aware 2x2 joint bilateral upsampling of coarse depth & normal guided by fine grayscale."""
+    Hc, Wc = dc.shape
+    H, W = gf.shape
+    yf = (jnp.arange(H, dtype=jnp.float32) + jnp.float32(0.5)) * jnp.float32(Hc / float(H)) - jnp.float32(0.5)
+    xf = (jnp.arange(W, dtype=jnp.float32) + jnp.float32(0.5)) * jnp.float32(Wc / float(W)) - jnp.float32(0.5)
+    y0 = jnp.clip(jnp.floor(yf).astype(jnp.int32), 0, Hc - 1)
+    x0 = jnp.clip(jnp.floor(xf).astype(jnp.int32), 0, Wc - 1)
+    y1 = jnp.minimum(y0 + 1, Hc - 1)
+    x1 = jnp.minimum(x0 + 1, Wc - 1)
+    wy = jnp.clip(yf - y0.astype(jnp.float32), 0.0, 1.0)[:, None]
+    wx = jnp.clip(xf - x0.astype(jnp.float32), 0.0, 1.0)[None, :]
+
+    inv_2s2 = jnp.float32(0.5 / (sigma_guide * sigma_guide))
+    gf_f = jnp.where(jnp.isfinite(gf), gf.astype(jnp.float32), jnp.float32(0.0))
+    gc_f = jnp.where(jnp.isfinite(gc), gc.astype(jnp.float32), jnp.float32(0.0))
+
+    d_acc = jnp.zeros((H, W), dtype=jnp.float32)
+    n_acc = jnp.zeros((H, W, 3), dtype=jnp.float32)
+    w_acc = jnp.zeros((H, W), dtype=jnp.float32)
+    for yi, w_y in ((y0, jnp.float32(1.0) - wy), (y1, wy)):
+        for xi, w_x in ((x0, jnp.float32(1.0) - wx), (x1, wx)):
+            g_nb = gc_f[yi[:, None], xi[None, :]]
+            diff = gf_f - g_nb
+            w = (w_y * w_x) * jnp.exp(-(diff * diff) * inv_2s2) + jnp.float32(1e-6) * (w_y * w_x)
+            d_acc = d_acc + w * dc[yi[:, None], xi[None, :]]
+            n_acc = n_acc + w[:, :, None] * nc[yi[:, None], xi[None, :]]
+            w_acc = w_acc + w
+    inv_w = jnp.float32(1.0) / jnp.maximum(w_acc, jnp.float32(1e-8))
+    d_up = jnp.clip(d_acc * inv_w, d_min_s, d_max_s)
+    n_up = safe_normalize(n_acc, eps=1e-8)
+    return d_up, n_up
+
+
 def _solve_photo_multiscale_core(
     ref_gray: jnp.ndarray,
     ref_K: jnp.ndarray,
@@ -1102,18 +1144,81 @@ def _solve_photo_multiscale_core(
     src_quads: Optional[jnp.ndarray] = None,
     src_quads_coarse: Optional[jnp.ndarray] = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    """Shared coarse-to-fine Stage-1 Photometric PatchMatch core for single-view and shared-bank paths."""
+    """Shared coarse-to-fine Stage-1 Photometric PatchMatch core (2-level or 3-level for >=1200px)."""
     H, W = ref_gray.shape
     d_min_s, d_max_s = _sanitize_mvs_depth_bounds(d_min, d_max)
-    k_d, k_n, k_c, k_pm = jax.random.split(key, 4)
+    k_d, k_n, k_q, k_c, k_pm = jax.random.split(key, 5)
 
     if use_coarse:
         assert ref_g_coarse is not None and src_g_coarse_c is not None
         assert ref_K_coarse is not None and src_Ks_coarse is not None
         Hc, Wc = ref_g_coarse.shape
-        rays_c = _compute_ray_grid(Hc, Wc, ref_K_coarse)
-        init_dc = jax.random.uniform(k_d, shape=(Hc, Wc), minval=d_min_s, maxval=d_max_s, dtype=jnp.float32)
-        init_nc = _sample_random_normals(k_n, Hc, Wc, rays_c)
+        use_quarter = max(H, W) >= 1200 and min(Hc, Wc) >= 64
+        if use_quarter:
+            # 3-level pyramid (1/4 -> 1/2 -> 1/1) for high-resolution 1200p-4K MVS.
+            Hq, Wq = max(32, Hc // 2), max(32, Wc // 2)
+            sx_q, sy_q = Wq / float(Wc), Hq / float(Hc)
+            ref_g_q = jax.image.resize(ref_g_coarse, (Hq, Wq), method="bilinear")
+            ref_K_q = ref_K_coarse * jnp.array(
+                [[sx_q, 1.0, sx_q], [1.0, sy_q, sy_q], [1.0, 1.0, 1.0]], dtype=jnp.float32
+            )
+            S_src, Hsc, Wsc = src_g_coarse_c.shape
+            Hsq, Wsq = max(32, Hsc // 2), max(32, Wsc // 2)
+            ssx_q, ssy_q = Wsq / float(Wsc), Hsq / float(Hsc)
+            src_g_q_c = jax.image.resize(
+                src_g_coarse_c.astype(jnp.float32), (S_src, Hsq, Wsq), method="bilinear"
+            ).astype(jnp.float16)
+            src_Ks_q = src_Ks_coarse * jnp.array(
+                [[[ssx_q, 1.0, ssx_q], [1.0, ssy_q, ssy_q], [1.0, 1.0, 1.0]]], dtype=jnp.float32
+            )
+            src_hws_q = (
+                jnp.stack(
+                    [
+                        jnp.maximum(jnp.floor(src_hws_coarse[:, 0] * ssy_q), 1.0),
+                        jnp.maximum(jnp.floor(src_hws_coarse[:, 1] * ssx_q), 1.0),
+                    ],
+                    axis=-1,
+                )
+                if src_hws_coarse is not None
+                else None
+            )
+            rays_q = _compute_ray_grid(Hq, Wq, ref_K_q)
+            init_dq = jax.random.uniform(k_d, shape=(Hq, Wq), minval=d_min_s, maxval=d_max_s, dtype=jnp.float32)
+            init_nq = _sample_random_normals(k_n, Hq, Wq, rays_q)
+            dq, nq, _cq = _patchmatch_solve_view_core(
+                ref_g_q,
+                ref_K_q,
+                src_g_q_c,
+                src_Ks_q,
+                R_rels,
+                t_rels,
+                None,
+                init_dq,
+                init_nq,
+                d_min_s,
+                d_max_s,
+                sigma_spatial,
+                sigma_color,
+                0.0,
+                geom_max_cost,
+                k_q,
+                coarse_iters,
+                radius,
+                step,
+                top_k_views,
+                False,
+                src_indices=src_indices,
+                src_hws=src_hws_q,
+                src_valid=src_valid,
+                src_quads=None,
+            )
+            init_dc, init_nc = _joint_bilateral_upsample_dn(dq, nq, ref_g_q, ref_g_coarse, d_min_s, d_max_s)
+            mid_iters = jnp.minimum(coarse_iters, jnp.int32(2))
+        else:
+            rays_c = _compute_ray_grid(Hc, Wc, ref_K_coarse)
+            init_dc = jax.random.uniform(k_d, shape=(Hc, Wc), minval=d_min_s, maxval=d_max_s, dtype=jnp.float32)
+            init_nc = _sample_random_normals(k_n, Hc, Wc, rays_c)
+            mid_iters = coarse_iters
         dc, nc, _cc = _patchmatch_solve_view_core(
             ref_g_coarse,
             ref_K_coarse,
@@ -1131,7 +1236,7 @@ def _solve_photo_multiscale_core(
             0.0,
             geom_max_cost,
             k_c,
-            coarse_iters,
+            mid_iters,
             radius,
             step,
             top_k_views,
@@ -1141,8 +1246,7 @@ def _solve_photo_multiscale_core(
             src_valid=src_valid,
             src_quads=src_quads_coarse,
         )
-        init_d = jnp.clip(jax.image.resize(dc, (H, W), method="bilinear"), d_min_s, d_max_s)
-        init_n = safe_normalize(jax.image.resize(nc, (H, W, 3), method="bilinear"), eps=1e-8)
+        init_d, init_n = _joint_bilateral_upsample_dn(dc, nc, ref_g_coarse, ref_gray, d_min_s, d_max_s)
     else:
         rays = _compute_ray_grid(H, W, ref_K)
         init_d = jax.random.uniform(k_d, shape=(H, W), minval=d_min_s, maxval=d_max_s, dtype=jnp.float32)

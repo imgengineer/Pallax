@@ -466,9 +466,10 @@ class _PallaxJit:
         rt_sig = _exec_cache.get_runtime_env_signature()
         backend = str(rt_sig[3])
         mem_key = (rt_sig, static_key, dyn_treedef, dyn_avals)
-        exe = self._exec_mem_cache.get(mem_key)
-        if exe is not None:
-            _exec_cache.record_mem_hit()
+        cached = self._exec_mem_cache.get(mem_key)
+        if cached is not None:
+            exe, disk_key = cached
+            _exec_cache.record_mem_hit(disk_key)
             return (exe(*dyn_args, **dyn_kwargs),)
 
         disk_key = _exec_cache.build_exec_cache_key(
@@ -482,7 +483,7 @@ class _PallaxJit:
         )
         exe = _exec_cache.load_cached_executable(disk_key, backend=backend)
         if exe is not None:
-            self._exec_mem_cache[mem_key] = exe
+            self._exec_mem_cache[mem_key] = (exe, disk_key)
             self._warm_called = True
             return (exe(*dyn_args, **dyn_kwargs),)
 
@@ -491,7 +492,7 @@ class _PallaxJit:
         with paused_gc():
             compiled = j.lower(*args, **kwargs).compile()
         _exec_cache.save_cached_executable(disk_key, compiled, backend=backend)
-        self._exec_mem_cache[mem_key] = compiled
+        self._exec_mem_cache[mem_key] = (compiled, disk_key)
         self._warm_called = True
         return (compiled(*dyn_args, **dyn_kwargs),)
 

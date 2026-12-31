@@ -441,6 +441,10 @@ def mosaic_separable_blur_2d_dynamic(img: jnp.ndarray, w_1d: jnp.ndarray) -> jnp
         and img.shape[0] >= 16
         and img.shape[1] >= 16
     ):
+        if _mk.has_tma_mosaic_gpu() and int(w_1d.shape[0]) <= 33:
+            from .blackwell import mosaic_tma_separable_blur_2d
+
+            return mosaic_tma_separable_blur_2d(img, w_1d)
         tmp = mosaic_blur_1d_horizontal_dynamic(img, w_1d)
         return mosaic_blur_1d_vertical_dynamic(tmp, w_1d)
     return _xla_separable_blur_2d(img, w_1d)
@@ -470,6 +474,10 @@ def mosaic_separable_blur_2d(img: jnp.ndarray, sigma: float, truncate: float = 3
         and img.shape[0] >= 16
         and img.shape[1] >= 16
     ):
+        if _mk.has_tma_mosaic_gpu() and len(weights) <= 33:
+            from .blackwell import mosaic_tma_separable_blur_2d
+
+            return mosaic_tma_separable_blur_2d(img, jnp.asarray(k, dtype=jnp.float32))
         tmp = mosaic_blur_1d_horizontal(img, weights)
         return mosaic_blur_1d_vertical(tmp, weights)
     return _xla_separable_blur_2d(img, jnp.asarray(k, dtype=img.dtype))

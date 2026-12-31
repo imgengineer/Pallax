@@ -24,6 +24,8 @@ from PIL import Image, ImageOps
 from pallax.config import DataLoaderConfig
 from pallax.data.exif import ExifMetadata, parse_exif_metadata
 
+import importlib.util as _importlib_util
+
 try:
     import cv2  # type: ignore
 
@@ -32,19 +34,29 @@ except ImportError:  # pragma: no cover
     cv2 = None
     _HAS_OPENCV = False
 
-try:
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            category=DeprecationWarning,
-            module=r"orbax\.checkpoint\..*",
-        )
-        import grain  # type: ignore
+_GRAIN_MOD = None
+_GRAIN_CHECKED = False
 
-    _HAS_GRAIN = hasattr(grain, "MapDataset") and hasattr(grain, "ReadOptions")
-except ImportError:  # pragma: no cover
-    grain = None
-    _HAS_GRAIN = False
+
+def _get_grain():
+    """Lazily import Google Grain (avoids ~270 ms import cost on threaded OpenCV paths)."""
+    global _GRAIN_MOD, _GRAIN_CHECKED
+    if not _GRAIN_CHECKED:
+        _GRAIN_CHECKED = True
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    category=DeprecationWarning,
+                    module=r"orbax\.checkpoint\..*",
+                )
+                import grain as _grain_mod  # type: ignore
+
+            if hasattr(_grain_mod, "MapDataset") and hasattr(_grain_mod, "ReadOptions"):
+                _GRAIN_MOD = _grain_mod
+        except ImportError:  # pragma: no cover
+            _GRAIN_MOD = None
+    return _GRAIN_MOD
 
 
 @lru_cache(maxsize=1)
@@ -56,7 +68,9 @@ def has_opencv() -> bool:
 @lru_cache(maxsize=1)
 def has_grain() -> bool:
     """Return True if Google Grain (``grain.MapDataset`` / ``ReadOptions``) is available."""
-    return _HAS_GRAIN
+    if _GRAIN_CHECKED:
+        return _GRAIN_MOD is not None
+    return _importlib_util.find_spec("grain") is not None
 
 
 @dataclass
@@ -430,8 +444,11 @@ def _validate_loader_config(cfg: DataLoaderConfig) -> Tuple[str, str, int, int]:
     if backend not in ("grain", "sequential"):
         raise ValueError(f"Unknown dataloader backend '{cfg.backend}'. Expected 'grain' or 'sequential'")
     decoder = str(cfg.image_decoder).strip().lower()
-    if decoder not in ("opencv", "pillow"):
-        raise ValueError(f"Unknown image_decoder '{cfg.image_decoder}'. Expected 'opencv' or 'pillow'")
+    if decoder not in ("opencv", "pillow", "nvimgcodec", "gpu", "auto"):
+        raise ValueError(
+            f"Unknown image_decoder '{cfg.image_decoder}'. "
+            "Expected 'opencv', 'pillow', 'nvimgcodec', 'gpu', or 'auto'"
+        )
     shard_cnt = int(cfg.shard_count)
     shard_idx = int(cfg.shard_index)
     if shard_cnt < 1:
@@ -439,6 +456,15 @@ def _validate_loader_config(cfg: DataLoaderConfig) -> Tuple[str, str, int, int]:
     if shard_idx < 0 or shard_idx >= shard_cnt:
         raise ValueError(f"Invalid shard_index={shard_idx} for shard_count={shard_cnt}")
     return backend, decoder, shard_cnt, shard_idx
+
+
+def _should_use_gpu_decoder(decoder: str) -> bool:
+    """Return True if the requested image_decoder should use the nvImageCodec GPU batch path."""
+    if decoder not in ("nvimgcodec", "gpu", "auto"):
+        return False
+    from pallax.data.gpu_decode import gpu_hardware_decode_available
+
+    return gpu_hardware_decode_available()
 
 
 def _resolve_mp_workers(num_items: int, cfg: DataLoaderConfig, decoder: str) -> int:
@@ -449,7 +475,7 @@ def _resolve_mp_workers(num_items: int, cfg: DataLoaderConfig, decoder: str) -> 
     # Auto mode (-1): OpenCV releases the GIL in C++, so Grain ReadOptions threads
     # run truly parallel with zero process-spawn latency and zero IPC array pickling.
     # Only spawn mp_prefetch automatically when falling back to GIL-bound Pillow decoding.
-    if decoder == "opencv" and _HAS_OPENCV:
+    if decoder != "pillow" and _HAS_OPENCV:
         return 0
     if num_items >= int(cfg.mp_min_images):
         cpus = os.cpu_count() or 2
@@ -462,42 +488,74 @@ def _iter_via_grain(
     transform,
     cfg: DataLoaderConfig,
 ):
-    """Stream deterministic prefetched records through Google Grain (threads + optional mp_prefetch)."""
+    """Stream deterministic prefetched records via threads (zero Grain import) or Grain mp_prefetch."""
     backend, decoder, shard_cnt, shard_idx = _validate_loader_config(cfg)
     n_total = len(records)
     if n_total == 0:
         return
 
-    use_grain = (backend == "grain") and _HAS_GRAIN
-    if not use_grain:
-        sliced = records[shard_idx::shard_cnt] if shard_cnt > 1 else records
+    sliced = records[shard_idx::shard_cnt] if shard_cnt > 1 else records
+    n_local = len(sliced)
+    if n_local == 0:
+        return
+
+    if backend != "grain":
         for rec in sliced:
             yield transform(rec)
         return
 
-    ds = grain.MapDataset.source(list(records))
+    n_threads = max(1, min(int(cfg.num_threads), n_local))
+    buf_size = max(1, min(int(cfg.prefetch_buffer_size), n_local))
+    n_workers = _resolve_mp_workers(n_local, cfg, decoder)
+
+    # Fast deterministic multi-threaded sliding-window prefetcher (avoids ~270 ms Grain/Orbax import
+    # on the default OpenCV GIL-free path while preserving exact order, sharding, and buffer bounds).
+    if n_workers <= 0:
+        if n_threads <= 1 or n_local <= 1:
+            for rec in sliced:
+                yield transform(rec)
+            return
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=n_threads, thread_name_prefix="pallax_decode") as pool:
+            q = deque()
+            it_rec = iter(sliced)
+            for _ in range(buf_size):
+                try:
+                    q.append(pool.submit(transform, next(it_rec)))
+                except StopIteration:
+                    break
+            while q:
+                fut = q.popleft()
+                try:
+                    nxt = next(it_rec)
+                    q.append(pool.submit(transform, nxt))
+                except StopIteration:
+                    pass
+                yield fut.result()
+        return
+
+    grain_mod = _get_grain()
+    if grain_mod is None:
+        for rec in sliced:
+            yield transform(rec)
+        return
+
+    ds = grain_mod.MapDataset.source(list(records))
     if shard_cnt > 1:
         ds = ds[shard_idx::shard_cnt]
     ds = ds.map(transform)
 
-    n_local = len(ds)
-    if n_local == 0:
-        return
-
-    n_threads = max(1, min(int(cfg.num_threads), n_local))
-    buf_size = max(1, min(int(cfg.prefetch_buffer_size), n_local))
     iter_ds = ds.to_iter_dataset(
-        grain.ReadOptions(num_threads=n_threads, prefetch_buffer_size=buf_size)
+        grain_mod.ReadOptions(num_threads=n_threads, prefetch_buffer_size=buf_size)
     )
-
-    n_workers = _resolve_mp_workers(n_local, cfg, decoder)
-    if n_workers > 0:
-        iter_ds = iter_ds.mp_prefetch(
-            grain.MultiprocessingOptions(
-                num_workers=min(n_workers, n_local),
-                per_worker_buffer_size=max(1, int(cfg.mp_per_worker_buffer_size)),
-            )
+    iter_ds = iter_ds.mp_prefetch(
+        grain_mod.MultiprocessingOptions(
+            num_workers=min(n_workers, n_local),
+            per_worker_buffer_size=max(1, int(cfg.mp_per_worker_buffer_size)),
         )
+    )
 
     it = iter(iter_ds)
     try:
@@ -519,18 +577,60 @@ def iter_feature_images(
     start_image_id: int = 1,
     config: Optional[DataLoaderConfig] = None,
 ) -> Iterator[FeatureImageSample]:
-    """Stream decoded grayscale/RGB images, EXIF metadata & optional masks via Grain + OpenCV."""
+    """Stream decoded grayscale/RGB images, EXIF metadata & optional masks via Grain/OpenCV or nvImageCodec GPU."""
     cfg = config or DataLoaderConfig()
-    _, decoder, _, _ = _validate_loader_config(cfg)
+    _, decoder, shard_cnt, shard_idx = _validate_loader_config(cfg)
     records = [
         (start_image_id + idx, p.relative_to(image_root).as_posix() if image_root is not None else p.name, str(p))
         for idx, p in enumerate(map(Path, image_paths))
     ]
+    if _should_use_gpu_decoder(decoder):
+        from pallax.data.gpu_decode import decode_images_gpu_batch
+
+        sliced = records[shard_idx::shard_cnt] if shard_cnt > 1 else records
+        batch_size = max(1, min(16, int(cfg.prefetch_buffer_size)))
+        mask_root = Path(mask_dir) if mask_dir is not None else None
+        for start in range(0, len(sliced), batch_size):
+            chunk = sliced[start : start + batch_size]
+            decoded = decode_images_gpu_batch(
+                [c[2] for c in chunk],
+                max_image_size=int(max_image_size),
+                return_gray=bool(return_gray),
+                ignore_exif_orientation=bool(cfg.ignore_exif_orientation),
+                to_host_numpy=True,
+            )
+            for (iid, name, path_str), (gray, rgb, orig_w, orig_h, sx, sy) in zip(chunk, decoded):
+                p = Path(path_str)
+                exif = parse_exif_metadata(path_str, orig_w, orig_h) if parse_exif else None
+                mask_arr: Optional[np.ndarray] = None
+                if mask_root is not None:
+                    mp = _resolve_mask_path(mask_root, name)
+                    if mp is not None:
+                        mask_arr = decode_mask_opencv(
+                            mp,
+                            use_opencv=True,
+                            ignore_exif_orientation=bool(cfg.ignore_exif_orientation),
+                        )
+                yield FeatureImageSample(
+                    image_id=iid,
+                    path=p,
+                    name=name,
+                    gray=gray,
+                    rgb=rgb,
+                    orig_w=orig_w,
+                    orig_h=orig_h,
+                    scale_x=sx,
+                    scale_y=sy,
+                    exif=exif,
+                    mask=mask_arr,
+                )
+        return
+
     transform = _FeatureDecodeTransform(
         max_image_size=int(max_image_size),
         mask_dir=str(Path(mask_dir)) if mask_dir is not None else None,
         parse_exif=bool(parse_exif),
-        use_opencv=(decoder == "opencv"),
+        use_opencv=(decoder != "pillow"),
         ignore_exif_orientation=bool(cfg.ignore_exif_orientation),
         return_gray=bool(return_gray),
     )
@@ -543,12 +643,30 @@ def iter_undistort_images(
     decode_max_size: int = 0,
     config: Optional[DataLoaderConfig] = None,
 ) -> Iterator[UndistortImageSample]:
-    """Stream RGB images for Stage 5 undistortion via Grain + OpenCV."""
+    """Stream RGB images for Stage 5 undistortion via Grain/OpenCV or nvImageCodec GPU."""
     cfg = config or DataLoaderConfig()
-    _, decoder, _, _ = _validate_loader_config(cfg)
+    _, decoder, shard_cnt, shard_idx = _validate_loader_config(cfg)
     records = [(int(iid), str(name), str(Path(path))) for iid, name, path in image_items]
+    if _should_use_gpu_decoder(decoder):
+        from pallax.data.gpu_decode import decode_images_gpu_batch
+
+        sliced = records[shard_idx::shard_cnt] if shard_cnt > 1 else records
+        batch_size = max(1, min(16, int(cfg.prefetch_buffer_size)))
+        for start in range(0, len(sliced), batch_size):
+            chunk = sliced[start : start + batch_size]
+            decoded = decode_images_gpu_batch(
+                [c[2] for c in chunk],
+                max_image_size=int(decode_max_size),
+                return_gray=False,
+                ignore_exif_orientation=bool(cfg.ignore_exif_orientation),
+                to_host_numpy=True,
+            )
+            for (iid, name, _path_str), (_gray, rgb, _ow, _oh, _sx, _sy) in zip(chunk, decoded):
+                yield UndistortImageSample(image_id=iid, name=name, rgb=rgb)
+        return
+
     transform = _UndistortDecodeTransform(
-        use_opencv=(decoder == "opencv"),
+        use_opencv=(decoder != "pillow"),
         ignore_exif_orientation=bool(cfg.ignore_exif_orientation),
         decode_max_size=int(decode_max_size),
     )

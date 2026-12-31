@@ -413,6 +413,7 @@ def _run_calibrated_wave25_tier(tier_items: list, stage_5: int, B_uni: int, ctx:
                 item["in_e_np"] = in5_np[loc_i]
                 item["cost_e"] = c5
                 item["n_e"] = int(n5_np[loc_i])
+                item["gpu_best"] = False
 
     for f_start in range(0, len(tier_items), P_5):
         sub_fb = tier_items[f_start : f_start + P_5]
@@ -504,6 +505,94 @@ def _finalize_calibrated_pair_result(
     )
 
 
+@pallax_jit
+def _cast_w1_to_f32_jit(
+    K1: jnp.ndarray,
+    K2: jnp.ndarray,
+    uv1: jnp.ndarray,
+    uv2: jnp.ndarray,
+    px1: jnp.ndarray,
+    px2: jnp.ndarray,
+):
+    return (
+        K1.astype(jnp.float32),
+        K2.astype(jnp.float32),
+        uv1.astype(jnp.float32),
+        uv2.astype(jnp.float32),
+        px1.astype(jnp.float32),
+        px2.astype(jnp.float32),
+    )
+
+
+@pallax_jit
+def _gather_w1_7_jit(
+    K1: jnp.ndarray,
+    K2: jnp.ndarray,
+    uv1: jnp.ndarray,
+    uv2: jnp.ndarray,
+    px1: jnp.ndarray,
+    px2: jnp.ndarray,
+    vm: jnp.ndarray,
+    slots: jnp.ndarray,
+):
+    return K1[slots], K2[slots], uv1[slots], uv2[slots], px1[slots], px2[slots], vm[slots]
+
+
+@pallax_jit
+def _gather_w1_px_jit(
+    px1: jnp.ndarray,
+    px2: jnp.ndarray,
+    vm: jnp.ndarray,
+    slots: jnp.ndarray,
+):
+    return px1[slots], px2[slots], vm[slots]
+
+
+@pallax_jit
+def _merge_w2_best_jit(
+    E_best: jnp.ndarray,
+    in_best: jnp.ndarray,
+    E2: jnp.ndarray,
+    in2: jnp.ndarray,
+    src_loc: jnp.ndarray,
+    update_mask: jnp.ndarray,
+):
+    """Fixed-shape duplicate-safe Wave-2 best-model merge on GPU (zero dynamic scatters)."""
+    return (
+        jnp.where(update_mask[:, None, None], E2[src_loc], E_best),
+        jnp.where(update_mask[:, None], in2[src_loc], in_best),
+    )
+
+
+@pallax_jit(static_argnames=("to_f64",))
+def _gather_w3_with_best_jit(
+    K1: jnp.ndarray,
+    K2: jnp.ndarray,
+    uv1: jnp.ndarray,
+    uv2: jnp.ndarray,
+    px1: jnp.ndarray,
+    px2: jnp.ndarray,
+    vm: jnp.ndarray,
+    E_best: jnp.ndarray,
+    in_best: jnp.ndarray,
+    slots: jnp.ndarray,
+    *,
+    to_f64: bool,
+):
+    e_sel = E_best[slots]
+    return (
+        K1[slots],
+        K2[slots],
+        uv1[slots],
+        uv2[slots],
+        px1[slots],
+        px2[slots],
+        vm[slots],
+        e_sel.astype(jnp.float64) if to_f64 else e_sel,
+        in_best[slots],
+    )
+
+
 def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyContext) -> dict:
     """Verify one uniform match-count bucket of calibrated camera pairs in GPU waves."""
     K_cand = len(bucket_items)
@@ -517,11 +606,12 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
     reuse_w1_gpu = (ctx.sharding is None) and (K_cand <= P_b)
     use_fp32_w1 = (ctx.solver_mode != "5pt") and (not reuse_w1_gpu)
     w1_gpu_cache = None
+    w1_f32_cache = None
+    w1_best_E_gpu: Optional[jax.Array] = None
+    w1_best_in_gpu: Optional[jax.Array] = None
     prev_w1 = None
 
-    def _gather_from_w1_gpu(items_list, seeds_list, P_target: int, *, px_only: bool = False):
-        assert w1_gpu_cache is not None
-        K1_c, K2_c, uv1_c, uv2_c, px1_c, px2_c, vm_c = w1_gpu_cache
+    def _build_w1_slots(items_list, seeds_list, P_target: int):
         k_sub = len(items_list)
         ms_arr = np.empty((P_target,), dtype=np.int32)
         sd_arr = np.empty((P_target,), dtype=np.int32)
@@ -538,26 +628,60 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
             slots[k_sub:] = slots[k_sub - 1]
             ms_arr[k_sub:] = ms_arr[k_sub - 1]
             sd_arr[k_sub:] = sd_arr[k_sub - 1]
+        return slots, ms_arr, sd_arr, is_identity
+
+    def _gather_from_w1_gpu(
+        items_list, seeds_list, P_target: int, *, px_only: bool = False, use_f32: bool = False
+    ):
+        assert w1_gpu_cache is not None
+        K1_c, K2_c, uv1_c, uv2_c, px1_c, px2_c, vm_c = w1_gpu_cache
+        if use_f32 and w1_f32_cache is not None:
+            K1_s, K2_s, uv1_s, uv2_s, px1_s, px2_s = w1_f32_cache
+            if ctx.solver_mode == "5pt":
+                uv1_s, uv2_s = uv1_c, uv2_c
+        else:
+            K1_s, K2_s, uv1_s, uv2_s, px1_s, px2_s = K1_c, K2_c, uv1_c, uv2_c, px1_c, px2_c
+        slots, ms_arr, sd_arr, is_identity = _build_w1_slots(items_list, seeds_list, P_target)
         if is_identity:
             if px_only:
-                return None, None, None, None, px1_c, px2_c, vm_c, ms_arr, sd_arr
-            return K1_c, K2_c, uv1_c, uv2_c, px1_c, px2_c, vm_c, ms_arr, sd_arr
+                return None, None, None, None, px1_s, px2_s, vm_c, ms_arr, sd_arr, None
+            return K1_s, K2_s, uv1_s, uv2_s, px1_s, px2_s, vm_c, ms_arr, sd_arr, None
         slots_j = jax.device_put(slots)
         if px_only:
-            return None, None, None, None, px1_c[slots_j], px2_c[slots_j], vm_c[slots_j], ms_arr, sd_arr
-        return (
-            K1_c[slots_j],
-            K2_c[slots_j],
-            uv1_c[slots_j],
-            uv2_c[slots_j],
-            px1_c[slots_j],
-            px2_c[slots_j],
-            vm_c[slots_j],
-            ms_arr,
-            sd_arr,
+            px1_g, px2_g, vm_g = _gather_w1_px_jit(px1_s, px2_s, vm_c, slots_j)
+            return None, None, None, None, px1_g, px2_g, vm_g, ms_arr, sd_arr, slots_j
+        K1_g, K2_g, uv1_g, uv2_g, px1_g, px2_g, vm_g = _gather_w1_7_jit(
+            K1_s, K2_s, uv1_s, uv2_s, px1_s, px2_s, vm_c, slots_j
         )
+        return K1_g, K2_g, uv1_g, uv2_g, px1_g, px2_g, vm_g, ms_arr, sd_arr, slots_j
 
     def _drain_w1(sub_cands_d, K_sub_d, E1_b_d, in1_b_d, cost1_b_d, n1_b_d):
+        nonlocal w1_best_E_gpu, w1_best_in_gpu
+        if reuse_w1_gpu:
+            # Zero-mask-D2H fast path: keep (E1_b, in1_b) resident on GPU, download only tiny scalars!
+            w1_best_E_gpu = E1_b_d
+            w1_best_in_gpu = in1_b_d
+            n1_h, cost1_h = jax.device_get((n1_b_d, cost1_b_d))
+            n1_np = np.asarray(n1_h, dtype=np.int32)[:K_sub_d]
+            cost1_np = np.asarray(cost1_h, dtype=np.float64)[:K_sub_d]
+            for k_i, (pair_idx, i, j, matches, M, c1, c2) in enumerate(sub_cands_d):
+                wave1.append(
+                    {
+                        "pair": (i, j),
+                        "matches": matches,
+                        "M": M,
+                        "c1": c1,
+                        "c2": c2,
+                        "w1_slot": k_i,
+                        "seed_offset": pair_idx * 37 + i * 7 + j,
+                        "E_32_np": None,
+                        "in_e_np": None,
+                        "gpu_best": True,
+                        "cost_e": float(cost1_np[k_i]),
+                        "n_e": int(n1_np[k_i]),
+                    }
+                )
+            return
         E1_h, in1_h, n1_h, cost1_h = jax.device_get((E1_b_d, in1_b_d, n1_b_d, cost1_b_d))
         E1_np = np.asarray(E1_h, dtype=np.float32)[:K_sub_d]
         in1_np = np.asarray(in1_h, dtype=bool)[:K_sub_d]
@@ -575,6 +699,7 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
                     "seed_offset": pair_idx * 37 + i * 7 + j,
                     "E_32_np": E1_np[k_i],
                     "in_e_np": in1_np[k_i],
+                    "gpu_best": False,
                     "cost_e": float(cost1_np[k_i]),
                     "n_e": int(n1_np[k_i]),
                 }
@@ -589,32 +714,39 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
         )
         if reuse_w1_gpu:
             w1_gpu_cache = (K1_b, K2_b, uv1_b, uv2_b, px1_b, px2_b, vm_b)
+        K1_32_b, K2_32_b, uv1_32_b, uv2_32_b, px1_32_b, px2_32_b = (
+            (K1_b, K2_b, uv1_b, uv2_b, px1_b, px2_b)
+            if use_fp32_w1
+            else _cast_w1_to_f32_jit(K1_b, K2_b, uv1_b, uv2_b, px1_b, px2_b)
+        )
+        if reuse_w1_gpu:
+            w1_f32_cache = (K1_32_b, K2_32_b, uv1_32_b, uv2_32_b, px1_32_b, px2_32_b)
         ms_j, sd_j = ctx.put_sharded_tuple(((ms_all, jnp.int32), (seeds_all, jnp.int32)))
         if ctx.solver_mode == "5pt":
             E1_b, in1_b, cost1_b, n1_b = _ransac_essential_5pt_sampled_batch_gpu(
                 uv1_b,
                 uv2_b,
-                px1_b.astype(jnp.float32),
-                px2_b.astype(jnp.float32),
+                px1_32_b,
+                px2_32_b,
                 vm_b,
                 ms_j,
                 sd_j,
-                K1_b.astype(jnp.float32),
-                K2_b.astype(jnp.float32),
+                K1_32_b,
+                K2_32_b,
                 ctx.thresh_e_32,
                 ctx.stage1_n,
             )
         else:
             E1_b, in1_b, cost1_b, n1_b = _ransac_essential_sampled_batch_gpu(
-                uv1_b.astype(jnp.float32),
-                uv2_b.astype(jnp.float32),
-                px1_b.astype(jnp.float32),
-                px2_b.astype(jnp.float32),
+                uv1_32_b,
+                uv2_32_b,
+                px1_32_b,
+                px2_32_b,
                 vm_b,
                 ms_j,
                 sd_j,
-                K1_b.astype(jnp.float32),
-                K2_b.astype(jnp.float32),
+                K1_32_b,
+                K2_32_b,
                 ctx.thresh_e_32,
                 ctx.stage1_n,
             )
@@ -653,6 +785,30 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
     prev_w2 = None
 
     def _drain_w2(sub_t_d, k_t_d, E2_b_d, in2_b_d, cost2_b_d, n2_b_d):
+        nonlocal w1_best_E_gpu, w1_best_in_gpu
+        if w1_best_E_gpu is not None and w1_best_in_gpu is not None:
+            cost2_h, n2_h = jax.device_get((cost2_b_d, n2_b_d))
+            cost2_np = np.asarray(cost2_h, dtype=np.float64)[:k_t_d]
+            n2_np = np.asarray(n2_h, dtype=np.int32)[:k_t_d]
+            src_loc_np = np.zeros((P_b,), dtype=np.int32)
+            upd_mask_np = np.zeros((P_b,), dtype=bool)
+            any_upd = False
+            for loc_i, (item, _) in enumerate(sub_t_d):
+                c2 = float(cost2_np[loc_i])
+                if c2 < item["cost_e"]:
+                    item["cost_e"] = c2
+                    item["n_e"] = int(n2_np[loc_i])
+                    item["gpu_best"] = True
+                    sl = int(item["w1_slot"])
+                    src_loc_np[sl] = loc_i
+                    upd_mask_np[sl] = True
+                    any_upd = True
+            if any_upd:
+                src_j, m_j = jax.device_put((src_loc_np, upd_mask_np))
+                w1_best_E_gpu, w1_best_in_gpu = _merge_w2_best_jit(
+                    w1_best_E_gpu, w1_best_in_gpu, E2_b_d, in2_b_d, src_j, m_j
+                )
+            return
         E2_h, in2_h, cost2_h, n2_h = jax.device_get((E2_b_d, in2_b_d, cost2_b_d, n2_b_d))
         E2_np = np.asarray(E2_h, dtype=np.float32)[:k_t_d]
         in2_np = np.asarray(in2_h, dtype=bool)[:k_t_d]
@@ -672,26 +828,31 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
         items_t = [it for it, _sd in sub_t]
         seeds_t = [sd for _it, sd in sub_t]
         if w1_gpu_cache is not None:
-            K1_b2, K2_b2, uv1_b2, uv2_b2, px1_b2, px2_b2, vm_b2, ms_t, sd_t = _gather_from_w1_gpu(
-                items_t, seeds_t, P_b
+            K1_32_b2, K2_32_b2, uv1_b2, uv2_b2, px1_32_b2, px2_32_b2, vm_b2, ms_t, sd_t, _slots_w2 = (
+                _gather_from_w1_gpu(items_t, seeds_t, P_b, use_f32=True)
             )
+            uv1_32_b2, uv2_32_b2 = uv1_b2, uv2_b2
         else:
             K1_b2, K2_b2, uv1_b2, uv2_b2, px1_b2, px2_b2, vm_b2, ms_t, sd_t = _pack_prep_chunk(
                 items_t, seeds_t, P_b, B_uni, ctx, fp32_only=use_fp32_w1
             )
+            if use_fp32_w1:
+                K1_32_b2, K2_32_b2, uv1_32_b2, uv2_32_b2, px1_32_b2, px2_32_b2 = (
+                    K1_b2, K2_b2, uv1_b2, uv2_b2, px1_b2, px2_b2
+                )
+            else:
+                K1_32_b2, K2_32_b2, uv1_32_b2, uv2_32_b2, px1_32_b2, px2_32_b2 = (
+                    _cast_w1_to_f32_jit(K1_b2, K2_b2, uv1_b2, uv2_b2, px1_b2, px2_b2)
+                )
         ms_j2, sd_j2 = ctx.put_sharded_tuple(((ms_t, jnp.int32), (sd_t, jnp.int32)))
-        px1_32_b2 = px1_b2.astype(jnp.float32)
-        px2_32_b2 = px2_b2.astype(jnp.float32)
-        K1_32_b2 = K1_b2.astype(jnp.float32)
-        K2_32_b2 = K2_b2.astype(jnp.float32)
         if ctx.solver_mode == "5pt":
             E2_b, in2_b, cost2_b, n2_b = _ransac_essential_5pt_sampled_batch_gpu(
                 uv1_b2, uv2_b2, px1_32_b2, px2_32_b2, vm_b2, ms_j2, sd_j2, K1_32_b2, K2_32_b2, ctx.thresh_e_32, ctx.stage1_n
             )
         else:
             E2_b, in2_b, cost2_b, n2_b = _ransac_essential_sampled_batch_gpu(
-                uv1_b2.astype(jnp.float32),
-                uv2_b2.astype(jnp.float32),
+                uv1_32_b2,
+                uv2_32_b2,
                 px1_32_b2,
                 px2_32_b2,
                 vm_b2,
@@ -850,23 +1011,66 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
         grp = grp_all[w_start : w_start + P_w3]
         K_grp = len(grp)
         seeds_h = [int(cfg.seed + it["seed_offset"] + 100003) for it in grp]
-        if w1_gpu_cache is not None:
-            K1_b3, K2_b3, uv1_b3, uv2_b3, px1_b3, px2_b3, vm_b3, ms_h_np, seeds_h_np = (
-                _gather_from_w1_gpu(grp, seeds_h, P_w3)
-            )
+        if w1_gpu_cache is not None and w1_best_E_gpu is not None and w1_best_in_gpu is not None:
+            # Patch any Wave-2.5 5-pt CPU-rescued slots back into GPU cache via fixed-shape merge (rare)
+            cpu_patched = [it for it in grp if not it.get("gpu_best", False)]
+            if cpu_patched:
+                p_E_np = np.zeros((P_b, 3, 3), dtype=np.float32)
+                p_in_np = np.zeros((P_b, B_uni), dtype=bool)
+                p_mask_np = np.zeros((P_b,), dtype=bool)
+                for it in cpu_patched:
+                    sl = int(it["w1_slot"])
+                    p_E_np[sl] = it["E_32_np"].astype(np.float32, copy=False)
+                    p_in_np[sl] = it["in_e_np"]
+                    p_mask_np[sl] = True
+                    it["gpu_best"] = True
+                p_E_j, p_in_j, p_idx_j, p_m_j = jax.device_put(
+                    (p_E_np, p_in_np, np.arange(P_b, dtype=np.int32), p_mask_np)
+                )
+                w1_best_E_gpu, w1_best_in_gpu = _merge_w2_best_jit(
+                    w1_best_E_gpu, w1_best_in_gpu, p_E_j, p_in_j, p_idx_j, p_m_j
+                )
+            slots_w3_np, ms_h_np, seeds_h_np, is_id_w3 = _build_w1_slots(grp, seeds_h, P_w3)
+            K1_c, K2_c, uv1_c, uv2_c, px1_c, px2_c, vm_c = w1_gpu_cache
+            if is_id_w3:
+                K1_b3, K2_b3, uv1_b3, uv2_b3, px1_b3, px2_b3, vm_b3 = (
+                    K1_c, K2_c, uv1_c, uv2_c, px1_c, px2_c, vm_c
+                )
+                E_b3 = w1_best_E_gpu.astype(ctx.dtype) if ctx.dtype != jnp.float32 else w1_best_E_gpu
+                in_b3 = w1_best_in_gpu
+                ms_h_j, sd_h_j = ctx.put_sharded_tuple(((ms_h_np, jnp.int32), (seeds_h_np, jnp.int32)))
+            else:
+                slots_w3_j, ms_h_j, sd_h_j = ctx.put_sharded_tuple(
+                    ((slots_w3_np, jnp.int32), (ms_h_np, jnp.int32), (seeds_h_np, jnp.int32))
+                )
+                K1_b3, K2_b3, uv1_b3, uv2_b3, px1_b3, px2_b3, vm_b3, E_b3, in_b3 = (
+                    _gather_w3_with_best_jit(
+                        K1_c,
+                        K2_c,
+                        uv1_c,
+                        uv2_c,
+                        px1_c,
+                        px2_c,
+                        vm_c,
+                        w1_best_E_gpu,
+                        w1_best_in_gpu,
+                        slots_w3_j,
+                        to_f64=(ctx.dtype == jnp.float64),
+                    )
+                )
         else:
             K1_b3, K2_b3, uv1_b3, uv2_b3, px1_b3, px2_b3, vm_b3, ms_h_np, seeds_h_np = (
                 _pack_prep_chunk(grp, seeds_h, P_w3, B_uni, ctx)
             )
-        E_np3 = np.stack([it["E_32_np"].astype(ctx.np_dtype, copy=False) for it in grp], axis=0)
-        in_np3 = np.stack([it["in_e_np"] for it in grp], axis=0)
-        if K_grp < P_w3:
-            pad_n = P_w3 - K_grp
-            E_np3 = np.concatenate([E_np3, np.repeat(E_np3[-1:], pad_n, axis=0)], axis=0)
-            in_np3 = np.concatenate([in_np3, np.repeat(in_np3[-1:], pad_n, axis=0)], axis=0)
-        E_b3, in_b3, ms_h_j, sd_h_j = ctx.put_sharded_tuple(
-            ((E_np3, ctx.dtype), (in_np3, bool), (ms_h_np, jnp.int32), (seeds_h_np, jnp.int32))
-        )
+            E_np3 = np.stack([it["E_32_np"].astype(ctx.np_dtype, copy=False) for it in grp], axis=0)
+            in_np3 = np.stack([it["in_e_np"] for it in grp], axis=0)
+            if K_grp < P_w3:
+                pad_n = P_w3 - K_grp
+                E_np3 = np.concatenate([E_np3, np.repeat(E_np3[-1:], pad_n, axis=0)], axis=0)
+                in_np3 = np.concatenate([in_np3, np.repeat(in_np3[-1:], pad_n, axis=0)], axis=0)
+            E_b3, in_b3, ms_h_j, sd_h_j = ctx.put_sharded_tuple(
+                ((E_np3, ctx.dtype), (in_np3, bool), (ms_h_np, jnp.int32), (seeds_h_np, jnp.int32))
+            )
         w3_out = _wave3_polish_and_homography_batch_gpu(
             E_b3,
             in_b3,
@@ -914,16 +1118,19 @@ def _verify_calibrated_bucket(bucket_items: list, B_uni: int, ctx: _BatchVerifyC
         items_h = [it for it, _sd in sub_h]
         seeds_h = [sd for _it, sd in sub_h]
         if w1_gpu_cache is not None:
-            _K1_bh, _K2_bh, _uv1_bh, _uv2_bh, px1_bh, px2_bh, vm_bh, ms_h, sd_h = (
-                _gather_from_w1_gpu(items_h, seeds_h, P_w3, px_only=True)
+            _K1_bh, _K2_bh, _uv1_bh, _uv2_bh, px1_bh, px2_bh, vm_bh, ms_h, sd_h, _slots_h2 = (
+                _gather_from_w1_gpu(items_h, seeds_h, P_w3, px_only=True, use_f32=True)
             )
+            px1_bh_32, px2_bh_32 = px1_bh, px2_bh
         else:
             _K1_bh, _K2_bh, _uv1_bh, _uv2_bh, px1_bh, px2_bh, vm_bh, ms_h, sd_h = (
                 _pack_prep_chunk(items_h, seeds_h, P_w3, B_uni, ctx, px_only=True)
             )
+            px1_bh_32 = px1_bh.astype(jnp.float32)
+            px2_bh_32 = px2_bh.astype(jnp.float32)
         ms_hj, sd_hj = ctx.put_sharded_tuple(((ms_h, jnp.int32), (sd_h, jnp.int32)))
         H2_b, in2_h_b, cost2_h_b, n_h2_b = _ransac_homography_sampled_batch_gpu(
-            px1_bh.astype(jnp.float32), px2_bh.astype(jnp.float32), vm_bh, ms_hj, sd_hj, ctx.thresh_h_32, ctx.stage1_h
+            px1_bh_32, px2_bh_32, vm_bh, ms_hj, sd_hj, ctx.thresh_h_32, ctx.stage1_h
         )
         if prev_h2 is not None:
             _drain_h2(*prev_h2)

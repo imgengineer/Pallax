@@ -392,7 +392,7 @@ def cmd_batch(args: argparse.Namespace, extra: Sequence[str]) -> int:
 
 
 def cmd_serve(args: argparse.Namespace, extra: Sequence[str]) -> int:
-    from pallax.worker import PallaxServer, PallaxWorker
+    from pallax.worker import PallaxServer, PallaxServerPool, PallaxWorker
 
     if bool(args.stdio) == bool(args.socket):
         raise ValueError("pallax serve requires exactly one of --socket PATH or --stdio")
@@ -406,6 +406,27 @@ def cmd_serve(args: argparse.Namespace, extra: Sequence[str]) -> int:
     )
     if args.dense is not None:
         cfg = cfg.replace(run_dense=bool(args.dense))
+
+    gpus_raw = getattr(args, "gpus", None)
+    if gpus_raw:
+        if args.stdio:
+            raise ValueError("pallax serve --gpus requires --socket PATH (not --stdio)")
+        gpu_list = [g.strip() for g in str(gpus_raw).split(",") if g.strip()]
+        if not gpu_list:
+            raise ValueError(f"Invalid --gpus specification: {gpus_raw!r}")
+        pool = PallaxServerPool(
+            gpu_list,
+            socket_path=args.socket,
+            config=cfg,
+            mapper_type=args.mapper,
+            mesher=args.mesher,
+            aot_cache_dir=args.aot_cache or None,
+            warmup_images=args.warmup_images or None,
+            warmup_synthetic=bool(args.warmup_synthetic),
+            max_requests=args.max_requests,
+            quiet=bool(args.quiet),
+        )
+        return pool.serve_forever()
 
     worker = PallaxWorker(
         config=cfg,

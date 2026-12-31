@@ -331,11 +331,23 @@ class BAConfig(ConfigBase):
     caspar_diag_scaling_down: float = 1.0 / 3.0
     caspar_diag_exit_value: float = 1000.0
     caspar_adaptive_pcg_tol: bool = False
+    pcg_preconditioner: str = "auto"  # "auto", "block_jacobi", or "two_level"
+    linear_solver: str = "auto"  # "auto", "cholesky", "pcg", "sparse_direct", or "cudss"
     gpu_index: str = "-1"
 
     def __post_init__(self) -> None:
         if str(self.backend).strip().lower() not in ("ceres", "caspar"):
             raise ValueError(f"Unsupported BA backend '{self.backend}'; expected 'ceres' or 'caspar'.")
+        if str(self.pcg_preconditioner).strip().lower() not in ("auto", "block_jacobi", "two_level"):
+            raise ValueError(
+                f"Unsupported BA pcg_preconditioner '{self.pcg_preconditioner}'; "
+                "expected 'auto', 'block_jacobi', or 'two_level'."
+            )
+        if str(self.linear_solver).strip().lower() not in ("auto", "cholesky", "pcg", "sparse_direct", "cudss"):
+            raise ValueError(
+                f"Unsupported BA linear_solver '{self.linear_solver}'; "
+                "expected 'auto', 'cholesky', 'pcg', 'sparse_direct', or 'cudss'."
+            )
         if str(self.loss_type).strip().lower() not in ("linear", "huber", "cauchy"):
             raise ValueError(f"Unsupported BA loss_type '{self.loss_type}'; expected 'linear', 'huber', or 'cauchy'.")
         if self.max_iterations < 0:
@@ -399,6 +411,11 @@ class SfMConfig(ConfigBase):
     init_max_reg_trials: int = 2
     random_seed: int = -1
     min_num_matches: int = 15
+    batch_reg_max_images: int = 2  # register up to K well-constrained images per BA round once >=6 cameras registered
+
+    def __post_init__(self) -> None:
+        if int(self.batch_reg_max_images) < 1:
+            raise ValueError(f"SfMConfig.batch_reg_max_images must be >= 1, got {self.batch_reg_max_images}")
 
 
 @dataclass(frozen=True)
@@ -467,7 +484,7 @@ class DataLoaderConfig(ConfigBase):
     """Configuration for the Google Grain + OpenCV data loading pipeline."""
 
     backend: str = "grain"  # "grain" (default) or "sequential"
-    image_decoder: str = "opencv"  # "opencv" (default) or "pillow"
+    image_decoder: str = "opencv"  # "opencv" (default), "pillow", "nvimgcodec", "gpu", or "auto"
     num_threads: int = 8  # Grain ReadOptions concurrent decode threads (OpenCV releases GIL)
     prefetch_buffer_size: int = 32  # Grain ReadOptions in-flight prefetch queue size
     mp_num_workers: int = -1  # -1=auto (mp_prefetch when N >= mp_min_images), 0=threads only, >0=force N workers
@@ -480,8 +497,11 @@ class DataLoaderConfig(ConfigBase):
     def __post_init__(self) -> None:
         if str(self.backend).strip().lower() not in ("grain", "sequential"):
             raise ValueError(f"Unknown dataloader backend '{self.backend}'. Expected 'grain' or 'sequential'")
-        if str(self.image_decoder).strip().lower() not in ("opencv", "pillow"):
-            raise ValueError(f"Unknown image_decoder '{self.image_decoder}'. Expected 'opencv' or 'pillow'")
+        if str(self.image_decoder).strip().lower() not in ("opencv", "pillow", "nvimgcodec", "gpu", "auto"):
+            raise ValueError(
+                f"Unknown image_decoder '{self.image_decoder}'. "
+                "Expected 'opencv', 'pillow', 'nvimgcodec', 'gpu', or 'auto'"
+            )
         if int(self.shard_count) < 1:
             raise ValueError(f"Invalid shard_count={self.shard_count}; must be >= 1")
         if int(self.shard_index) < 0 or int(self.shard_index) >= int(self.shard_count):

@@ -40,6 +40,7 @@ from .common import (
         "has_intr",
         "is_brown_conrady",
         "use_dense_intr_precond",
+        "num_coarse_clusters",
     ),
     donate_argnames=("Rs_init", "ts_init", "pts_init", "cam_u_init"),
 )
@@ -82,6 +83,9 @@ def _run_ba_lm_caspar_gpu(
     is_brown_conrady: bool = True,
     use_dense_intr_precond: bool = True,
     adaptive_pcg_tol: jnp.ndarray | bool = False,
+    img_cluster: jnp.ndarray | None = None,
+    cluster_centroids: jnp.ndarray | None = None,
+    num_coarse_clusters: int = 0,
 ):
     """CASPAR Camera-Tiled Adaptive-Reordering Implicit Schur-Jacobi PCG LM BA.
 
@@ -313,6 +317,42 @@ def _run_ba_lm_caspar_gpu(
             U_diag_s = U_pose_diag_s
         V_diag_s = jnp.diagonal(V_blocks_s, axis1=-2, axis2=-1)
         wu_rhs = (r_s * w_s[:, None]).T  # (2, M)
+        use_two_level = (
+            num_coarse_clusters > 0
+            and img_cluster is not None
+            and cluster_centroids is not None
+        )
+        if use_two_level:
+            from .sparse_schur import (
+                apply_two_level_coarse_correction,
+                build_se3_cluster_prolongation,
+                invert_two_level_coarse_schur,
+                precompute_two_level_coarse_terms_from_jxc,
+            )
+
+            P_act_tl = build_se3_cluster_prolongation(
+                Rs_s, active_c_s[:D_pose], img_cluster, cluster_centroids
+            )
+            J_xc_tl = jnp.stack(
+                [
+                    jnp.stack([jxc_prot[0], jxc_prot[1], jxc_prot[2]], axis=-1),
+                    jnp.stack([jxc_prot[3], jxc_prot[4], jxc_prot[5]], axis=-1),
+                ],
+                axis=-2,
+            )
+            p_rot_tl = jnp.stack([jxc_prot[6], jxc_prot[7], jxc_prot[8]], axis=-1)
+            U_obs_g_tl, W_c_tl = precompute_two_level_coarse_terms_from_jxc(
+                Rs_s,
+                J_xc_tl,
+                p_rot_tl,
+                w_s,
+                obs_img,
+                obs_pt,
+                P_act_tl,
+                img_cluster,
+                num_clusters=num_coarse_clusters,
+                n_pts=N_pts,
+            )
 
         def solve_step_at_lam(lam_val):
             eps_s = jnp.float32(1e-7)
@@ -508,11 +548,32 @@ def _run_ba_lm_caspar_gpu(
                 Sx = jct + U_damp_s * x_act
                 return jnp.where(active_c_s > 0.5, Sx, x)
 
+            if use_two_level:
+                S_coarse_inv_tl = invert_two_level_coarse_schur(
+                    U_obs_g_tl,
+                    W_c_tl,
+                    V_inv_s,
+                    H_prior_s,
+                    U_damp_s[:D_pose].reshape(N_img, 6),
+                    P_act_tl,
+                    img_cluster,
+                    num_clusters=num_coarse_clusters,
+                    n_pts=N_pts,
+                )
+
             def precond(v):
                 v_act = jnp.where(active_c_s > 0.5, v, jnp.float32(0.0))
                 vp = jnp.einsum(
                     "nij,nj->ni", S_pose_inv_s, v_act[:D_pose].reshape(N_img, 6)
                 ).reshape(D_pose)
+                if use_two_level:
+                    vp = vp + apply_two_level_coarse_correction(
+                        v_act[:D_pose],
+                        P_act_tl,
+                        img_cluster,
+                        S_coarse_inv_tl,
+                        num_clusters=num_coarse_clusters,
+                    )
                 if use_cam_block_intr:
                     v_blk = v_act[D_pose:][cam_intr_idx] * cam_intr_mask
                     z_blk = jnp.einsum("nkl,nl->nk", U_intr_blk_inv_s, v_blk) * cam_intr_mask

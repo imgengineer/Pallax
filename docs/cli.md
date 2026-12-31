@@ -76,7 +76,7 @@ pallax reconstruct --images imgs --workspace ws --config config.json -o mvs.max_
 | --- | --- |
 | `reconstruct` | 端到端三维重建（特征提取 → 匹配验证 → 稀疏 SfM → 可选稠密 MVS 与网格；支持 `--worker SOCK` 零 JAX 客户端） |
 | `batch` | 在单次预热 GPU 进程内连续重建多个场景（`--manifest jobs.json` 或 `--scenes-dir DIR --output-dir DIR`） |
-| `serve` | 常驻暖 GPU Worker 服务（Unix Socket `--socket PATH` 或 `--stdio` JSONL，另支持 `--ping` / `--shutdown`） |
+| `serve` | 常驻暖 GPU Worker 服务（Unix Socket `--socket PATH` 或 `--stdio` JSONL，支持 `--gpus 0,1` 多卡池与 `--ping` / `--shutdown`） |
 | `extract` | 仅执行特征提取并写入工作区 `database.db`（支持 `--worker SOCK`） |
 | `match` | 基于工作区 `database.db` 执行特征匹配与双视图几何验证（支持 `--worker SOCK`） |
 | `sfm` | 基于工作区 `database.db` 运行稀疏 SfM（`incremental` / `global` / `hierarchical`，支持 `--worker SOCK`） |
@@ -101,16 +101,18 @@ pallax reconstruct \
   --images /path/to/images \
   --workspace /path/to/workspace \
   --mapper global \                  # incremental | global | hierarchical
-  --mesher both \                    # poisson | delaunay | both | none
+  --mesher both \                    # poisson | delaunay | both | tsdf | none
   --dense \                          # --dense 或 --no-dense
   --preset aliked_lg \               # 可选命名预设
   --masks /path/to/masks \           # 可选前景/特征掩码目录
   --single-camera-per-folder \       # 按子目录共享内参
   --aot-cache ~/.cache/pallax_aot \  # 可选 .jaxaot 缓存目录
-  --worker /tmp/pallax.sock \        # 可选：直连常驻 pallax serve（零 JAX 导入，~1s 端到端）
+  --worker /tmp/pallax.sock \        # 可选：直连常驻 pallax serve（零 JAX 导入，~0.9–1.0s 端到端）
   --save-config ws/config.json \     # 保存最终生效的 JSON 配置
   -o sfm.shared_camera=true
 ```
+
+> 常用高阶覆盖选项示例：`-o mvs.pyramid_levels=3`（多尺度粗到细 MVS）、`-o sfm.global_ba.linear_solver=sparse_direct`（cuDSS/SciPy 稀疏直接 Schur 求解）、`-o sfm.global_ba.pcg_preconditioner=two_level`（两层 SE(3) 聚类预条件子）、`-o loader.decoder=nvimgcodec`（硬件 GPU JPEG 解码，缺省安全回退 OpenCV）。
 
 ### 多场景批处理与常驻 Worker：`batch` / `serve`
 
@@ -125,13 +127,14 @@ pallax batch \
 # 或使用 JSON manifest（支持按场景自定义 mapper / mesher / preset / overrides）
 pallax batch --manifest jobs.json --report batch_report.json
 
-# 2. 启动常驻暖 GPU Worker（支持 --warmup-images 预热指定分辨率，或 --stdio JSONL 管道模式）
+# 2. 启动常驻暖 GPU Worker（支持 --gpus 0,1 多卡并行池、--warmup-images 预热，或 --stdio JSONL 模式）
 pallax serve \
   --socket /tmp/pallax.sock \
+  --gpus 0,1 \
   --warmup-images /data/sample_scene/images \
   --mapper global --mesher both --dense &
 
-# 3. 独立 Shell 通过 --worker 零 JAX 导入直连常驻 Worker（全流程 ~0.93–1.01s）
+# 3. 独立 Shell 通过 --worker 零 JAX 导入直连常驻 Worker（多卡池自动并发分发请求与 batch 分片）
 pallax serve --socket /tmp/pallax.sock --ping
 pallax reconstruct --worker /tmp/pallax.sock --images /data/scene1/images --workspace /data/ws1
 pallax serve --socket /tmp/pallax.sock --shutdown
@@ -143,7 +146,7 @@ pallax serve --socket /tmp/pallax.sock --shutdown
 pallax extract --images imgs --workspace ws --masks masks --single-camera-per-folder --sift.max_num_features 8192
 pallax match   --images imgs --workspace ws --match.mode vocab_tree --match.guided_matching 1
 pallax sfm     --images imgs --workspace ws --mapper global
-pallax dense   --images imgs --workspace ws --mesher poisson --masks masks --mvs.max_image_size 800
+pallax dense   --images imgs --workspace ws --mesher tsdf --masks masks --mvs.max_image_size 800
 ```
 
 ### `ba`（独立光束法平差）

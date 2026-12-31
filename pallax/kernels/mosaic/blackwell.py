@@ -953,6 +953,7 @@ def mosaic_sampson_msac_scores_tma(
     valid_mask: jnp.ndarray,
     thresh_sq: jnp.ndarray | float,
     *,
+    cluster_multicast: Optional[bool] = None,
     interpret: Any = None,
 ) -> jnp.ndarray:
     """TMA double-buffered 8-hypothesis register-blocked Sampson MSAC kernel for Hopper/Blackwell.
@@ -960,19 +961,116 @@ def mosaic_sampson_msac_scores_tma(
     Streams packed ``(n_tiles, 5, 128)`` point tiles via hardware TMA ``copy_gmem_to_smem``
     into double-buffered SMEM and reuses each tile across 8 hypotheses in registers (halving
     point-stream traffic relative to the ``sm_75`` 4-hypothesis kernel).
+
+    When ``cluster_multicast=True`` (or auto-enabled for ``>= 16`` hypotheses on Hopper/Blackwell
+    with ``plgpu.ClusterBarrier``), launches 2-CTA clusters (16 hypotheses/cluster) and hardware
+    TMA-multicasts every point tile across both CTAs via ``collective_axes="cl"``, cutting
+    L2/HBM point-stream traffic by an additional 2x.
     """
     B_H = 8
     tsq_f = jnp.asarray(thresh_sq, dtype=jnp.float32)
 
-    Fs_p, orig_h = _pad_zero_axis0(Fs.astype(jnp.float32), B_H)
+    orig_h = int(Fs.shape[0])
+    use_cluster = (
+        bool(cluster_multicast)
+        if cluster_multicast is not None
+        else (orig_h >= 2 * B_H and interpret is None and hasattr(plgpu, "ClusterBarrier"))
+    )
+    pad_mult = (2 * B_H) if use_cluster else B_H
+    Fs_p, _ = _pad_zero_axis0(Fs.astype(jnp.float32), pad_mult)
     pts5, _m_p, n_tiles, steps = _pack_msac_points_tma(x1, x2, valid_mask)
     H_p = Fs_p.shape[0]
-    n_hb = H_p // B_H
 
     # Pack F (9 floats) + thresh_sq into 16-float (64-byte TMA-aligned) rows per hypothesis
     Fs_flat = Fs_p.reshape(H_p, 9)
     tsq_col = jnp.broadcast_to(tsq_f.reshape(1, 1), (H_p, 1))
     Fs_pad16 = jnp.concatenate([Fs_flat, tsq_col, jnp.zeros((H_p, 6), dtype=jnp.float32)], axis=1)
+
+    if use_cluster:
+        n_clusters = H_p // (2 * B_H)
+        pts6 = jnp.concatenate(
+            [pts5, jnp.zeros((n_tiles, 1, 128), dtype=jnp.float32)], axis=1
+        )
+
+        def sampson_tma_cluster_kern(f_g, pts_g, out_g, f_s, pts_s, out_s, f_bar, pt_bar, cons_bar):
+            cb = jax.lax.axis_index("cb")
+            cl = jax.lax.axis_index("cl")
+            hb = cb * jnp.int32(2) + cl
+            sl_h = pl.ds(hb * B_H, B_H)
+            plgpu.copy_gmem_to_smem(f_g.at[sl_h, :], f_s, f_bar)
+            for pf in range(steps):
+                plgpu.copy_gmem_to_smem(
+                    pts_g.at[pf, :, :], pts_s.at[pf], pt_bar.at[pf], collective_axes="cl"
+                )
+            plgpu.barrier_wait(f_bar)
+
+            tsq = f_s[0, 9]
+            f_mats = tuple(
+                (
+                    f_s[k, 0], f_s[k, 1], f_s[k, 2],
+                    f_s[k, 3], f_s[k, 4], f_s[k, 5],
+                    f_s[k, 6], f_s[k, 7], f_s[k, 8],
+                )
+                for k in range(B_H)
+            )
+            init_accs = tuple(jnp.zeros((128,), dtype=jnp.float32) for _ in range(B_H))
+
+            def body(t, accs):
+                t = t.astype(jnp.int32)
+                slot = jax.lax.rem(t, jnp.int32(steps))
+                plgpu.barrier_wait(pt_bar.at[slot])
+                px1 = pts_s[slot, 0, :]
+                py1 = pts_s[slot, 1, :]
+                px2 = pts_s[slot, 2, :]
+                py2 = pts_s[slot, 3, :]
+                mv = pts_s[slot, 4, :]
+                plgpu.commit_smem()
+                plgpu.barrier_arrive(cons_bar.at[slot])
+                plgpu.barrier_wait(cons_bar.at[slot])
+                next_t = t + jnp.int32(steps)
+
+                @pl.when(next_t < jnp.int32(n_tiles))
+                def _pf_pt():
+                    plgpu.copy_gmem_to_smem(
+                        pts_g.at[next_t, :, :],
+                        pts_s.at[slot],
+                        pt_bar.at[slot],
+                        collective_axes="cl",
+                    )
+
+                return _sampson_msac_tile_accum(f_mats, accs, px1, py1, px2, py2, mv, tsq)
+
+            final_accs = jax.lax.fori_loop(jnp.int32(0), jnp.int32(n_tiles), body, init_accs)
+            for k in range(B_H):
+                out_s[k] = jnp.sum(final_accs[k])
+            plgpu.commit_smem()
+            plgpu.copy_smem_to_gmem(out_s, out_g.at[sl_h])
+            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+
+        costs_p = plgpu.kernel(
+            sampson_tma_cluster_kern,
+            out_type=jax.ShapeDtypeStruct((H_p,), jnp.float32),
+            grid=(n_clusters,),
+            grid_names=("cb",),
+            cluster=(2,),
+            cluster_names=("cl",),
+            scratch_types=(
+                plgpu.SMEM((B_H, 16), jnp.float32),
+                plgpu.SMEM((steps, 6, 128), jnp.float32),
+                plgpu.SMEM((B_H,), jnp.float32),
+                plgpu.Barrier(num_arrivals=1),
+                plgpu.Barrier(num_arrivals=1, num_barriers=steps),
+                plgpu.ClusterBarrier(collective_axes=("cl",), num_barriers=steps),
+            ),
+            compiler_params=plgpu.CompilerParams(
+                lowering_semantics=plgpu.LoweringSemantics.Warpgroup,
+                reduction_scratch_bytes=6144,
+            ),
+            interpret=interpret,
+        )(Fs_pad16, pts6)
+        return costs_p[:orig_h]
+
+    n_hb = H_p // B_H
 
     def sampson_tma_kern(f_g, pts_g, out_g, f_s, pts_s, out_s, f_bar, pt_bar):
         hb = jax.lax.axis_index("hb")
@@ -1128,3 +1226,473 @@ def mosaic_homography_msac_scores_tma(
         interpret=interpret,
     )(Hs_pad16, pts5)
     return costs_p[:orig_h]
+
+
+def mosaic_tma_separable_blur_2d(
+    img: jnp.ndarray,
+    w_1d: jnp.ndarray,
+    *,
+    interpret: Any = None,
+) -> jnp.ndarray:
+    """Single-pass fused 2D TMA-pipelined separable Gaussian blur for Hopper/Blackwell.
+
+    Eliminates the intermediate ``(H, W)`` global-memory round-trip between horizontal and
+    vertical 1D passes by double-buffering 64-byte TMA-aligned horizontal input strips into
+    SMEM, horizontally convolving into an SMEM tile buffer, vertically reducing across ``BH=16``
+    output rows, and flushing a single 2D ``(16, 128)`` TMA tile write to GMEM.
+    """
+    H, W = int(img.shape[0]), int(img.shape[1])
+    k_len = int(w_1d.shape[0])
+    radius = k_len // 2
+    BH = 16
+    BW = 128
+    pad_x = max(16, ((radius + 15) // 16) * 16)
+    tw = BW + 2 * pad_x
+    h_p = ((H + BH - 1) // BH) * BH
+    w_p = ((W + BW - 1) // BW) * BW
+    n_by = h_p // BH
+    n_bx = w_p // BW
+    n_in_rows = BH + 2 * radius
+    steps = min(2, n_in_rows)
+
+    img_pad = jnp.pad(
+        img.astype(jnp.float32),
+        ((radius, radius + (h_p - H)), (pad_x, pad_x + (w_p - W))),
+        mode="edge",
+    )
+    k_pad = max(16, ((k_len + 15) // 16) * 16)
+    w_pad = jnp.pad(w_1d.astype(jnp.float32), (0, k_pad - k_len), mode="constant")
+    x_tap0 = pad_x - radius
+
+    def blur_tma_kern(img_g, w_g, out_g, in_s, w_s, hbuf_s, out_s, in_bar, w_bar):
+        by = jax.lax.axis_index("by")
+        bx = jax.lax.axis_index("bx")
+        y0 = by * jnp.int32(BH)
+        x0 = bx * jnp.int32(BW)
+
+        plgpu.copy_gmem_to_smem(w_g.at[:], w_s, w_bar)
+        for pf in range(steps):
+            plgpu.copy_gmem_to_smem(
+                img_g.at[y0 + jnp.int32(pf), pl.ds(x0, tw)],
+                in_s.at[pf],
+                in_bar.at[pf],
+            )
+        plgpu.barrier_wait(w_bar)
+
+        def _h_row_body(ry, _carry):
+            ry = ry.astype(jnp.int32)
+            slot = jax.lax.rem(ry, jnp.int32(steps))
+            plgpu.barrier_wait(in_bar.at[slot])
+
+            def _h_tap(tap, acc):
+                return acc + w_s[tap] * in_s[slot, pl.ds(jnp.int32(x_tap0) + tap, BW)]
+
+            h_val = jax.lax.fori_loop(
+                jnp.int32(0), jnp.int32(k_len), _h_tap, jnp.zeros((BW,), dtype=jnp.float32)
+            )
+            hbuf_s[ry, :] = h_val
+            plgpu.commit_smem()
+            nxt = ry + jnp.int32(steps)
+
+            @pl.when(nxt < jnp.int32(n_in_rows))
+            def _pf_row():
+                plgpu.copy_gmem_to_smem(
+                    img_g.at[y0 + nxt, pl.ds(x0, tw)],
+                    in_s.at[slot],
+                    in_bar.at[slot],
+                )
+
+            return jnp.int32(0)
+
+        _ = jax.lax.fori_loop(jnp.int32(0), jnp.int32(n_in_rows), _h_row_body, jnp.int32(0))
+
+        def _v_row_body(oy, _carry):
+            oy = oy.astype(jnp.int32)
+
+            def _v_tap(tap, acc):
+                return acc + w_s[tap] * hbuf_s[oy + tap, :]
+
+            v_val = jax.lax.fori_loop(
+                jnp.int32(0), jnp.int32(k_len), _v_tap, jnp.zeros((BW,), dtype=jnp.float32)
+            )
+            out_s[oy, :] = v_val
+            return jnp.int32(0)
+
+        _ = jax.lax.fori_loop(jnp.int32(0), jnp.int32(BH), _v_row_body, jnp.int32(0))
+        plgpu.commit_smem()
+        plgpu.copy_smem_to_gmem(out_s, out_g.at[pl.ds(y0, BH), pl.ds(x0, BW)])
+        plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+
+    out_p = plgpu.kernel(
+        blur_tma_kern,
+        out_type=jax.ShapeDtypeStruct((h_p, w_p), jnp.float32),
+        grid=(n_by, n_bx),
+        grid_names=("by", "bx"),
+        scratch_types=(
+            plgpu.SMEM((steps, tw), jnp.float32),
+            plgpu.SMEM((k_pad,), jnp.float32),
+            plgpu.SMEM((n_in_rows, BW), jnp.float32),
+            plgpu.SMEM((BH, BW), jnp.float32),
+            plgpu.Barrier(num_arrivals=1, num_barriers=steps),
+            plgpu.Barrier(num_arrivals=1),
+        ),
+        compiler_params=plgpu.CompilerParams(
+            lowering_semantics=plgpu.LoweringSemantics.Warpgroup,
+        ),
+        interpret=interpret,
+    )(img_pad, w_pad)
+    return out_p[:H, :W]
+
+
+def mosaic_tma_local_correlation_nhwc(
+    f0_bhwc: jnp.ndarray,
+    f1_bhwc: jnp.ndarray,
+    warp_bhw2: jnp.ndarray,
+    local_radius: int,
+    *,
+    nhwc: bool = True,
+    interpret: Any = None,
+) -> jnp.ndarray:
+    """TMA double-buffered row-strip local correlation kernel for RoMa v2 on Hopper/Blackwell.
+
+    Streams contiguous ``(2r+2, C_pad)`` warped neighbor row strips via hardware TMA 2D async
+    box transfers into double-buffered SMEM while computing bilinear-linearity factorized dot
+    products across 128-wide Warpgroup slices, with zero branches inside the inner loop.
+    """
+    import math
+
+    B, H, W, C = (int(d) for d in f0_bhwc.shape)
+    r = int(local_radius)
+    side = 2 * r + 1
+    side_p1 = 2 * r + 2
+    K = side * side
+    inv_sqrt_c = 1.0 / math.sqrt(float(C))
+
+    C_pad = ((C + 127) // 128) * 128
+    n_cb = C_pad // 128
+    K_pad = max(16, ((K + 15) // 16) * 16)
+    p_sp = 2 * r + 3
+    n_pix = B * H * W
+    steps = 2
+
+    f0_f = f0_bhwc.astype(jnp.float32) * jnp.float32(inv_sqrt_c)
+    f1_f = f1_bhwc.astype(jnp.float32)
+    if C_pad > C:
+        f0_f = jnp.pad(f0_f, ((0, 0), (0, 0), (0, 0), (0, C_pad - C)), mode="constant")
+        f1_f = jnp.pad(f1_f, ((0, 0), (0, 0), (0, 0), (0, C_pad - C)), mode="constant")
+    f0_flat = f0_f.reshape(n_pix, C_pad)
+    f1_pad = jnp.pad(f1_f, ((0, 0), (p_sp, p_sp), (p_sp, p_sp), (0, 0)), mode="constant")
+
+    warp_f = warp_bhw2.astype(jnp.float32)
+    px = (warp_f[..., 0] + jnp.float32(1.0)) * jnp.float32(float(W) * 0.5) - jnp.float32(0.5)
+    py = (warp_f[..., 1] + jnp.float32(1.0)) * jnp.float32(float(H) * 0.5) - jnp.float32(0.5)
+    px_c = jnp.clip(px, float(-r - 2), float(W + r + 1))
+    py_c = jnp.clip(py, float(-r - 2), float(H + r + 1))
+    x0 = jnp.floor(px_c).astype(jnp.int32)
+    y0 = jnp.floor(py_c).astype(jnp.int32)
+    lx = px_c - x0.astype(jnp.float32)
+    ly = py_c - y0.astype(jnp.float32)
+    hx = jnp.float32(1.0) - lx
+    hy = jnp.float32(1.0) - ly
+    b_grid = jnp.broadcast_to(jnp.arange(B, dtype=jnp.int32)[:, None, None], (B, H, W))
+
+    # 16-byte aligned per-pixel metadata for 100% TMA Warpgroup loads
+    meta_i = jnp.stack(
+        [
+            b_grid.reshape(n_pix),
+            (y0 + jnp.int32(p_sp - r)).reshape(n_pix),
+            (x0 + jnp.int32(p_sp - r)).reshape(n_pix),
+            jnp.zeros((n_pix,), dtype=jnp.int32),
+        ],
+        axis=-1,
+    )
+    meta_w = jnp.stack(
+        [
+            (hy * hx).reshape(n_pix),
+            (hy * lx).reshape(n_pix),
+            (ly * hx).reshape(n_pix),
+            (ly * lx).reshape(n_pix),
+        ],
+        axis=-1,
+    )
+
+    def corr_tma_kern(f0_g, f1_g, mi_g, mw_g, out_g, f0_s, f1_s, mi_s, mw_s, out_s, b0, b1, bm, bw):
+        p = jax.lax.axis_index("p")
+        plgpu.copy_gmem_to_smem(f0_g.at[p, :], f0_s, b0)
+        plgpu.copy_gmem_to_smem(mi_g.at[p, :], mi_s, bm)
+        plgpu.copy_gmem_to_smem(mw_g.at[p, :], mw_s, bw)
+        plgpu.barrier_wait(bm)
+        b_i = mi_s[0]
+        ys = mi_s[1]
+        xs = mi_s[2]
+        for pf in range(steps):
+            plgpu.copy_gmem_to_smem(
+                f1_g.at[b_i, ys + jnp.int32(pf), pl.ds(xs, side_p1), :],
+                f1_s.at[pf],
+                b1.at[pf],
+            )
+        plgpu.barrier_wait(b0)
+        plgpu.barrier_wait(bw)
+        w00 = mw_s[0]
+        w01 = mw_s[1]
+        w10 = mw_s[2]
+        w11 = mw_s[3]
+
+        def _dot_row(slot):
+            accs = [jnp.zeros((128,), dtype=jnp.float32) for _ in range(side_p1)]
+            for cb in range(n_cb):
+                sl_c = pl.ds(cb * 128, 128)
+                v0 = f0_s[sl_c]
+                for ox in range(side_p1):
+                    accs[ox] = accs[ox] + v0 * f1_s[slot, ox, sl_c]
+            return tuple(jnp.sum(a) for a in accs)
+
+        plgpu.barrier_wait(b1.at[0])
+        row0 = _dot_row(jnp.int32(0))
+        plgpu.commit_smem()
+        if side_p1 > steps:
+            plgpu.copy_gmem_to_smem(
+                f1_g.at[b_i, ys + jnp.int32(steps), pl.ds(xs, side_p1), :],
+                f1_s.at[0],
+                b1.at[0],
+            )
+
+        def _dy_body(dy_i, prev_row):
+            oy = dy_i + jnp.int32(1)
+            slot = jax.lax.rem(oy, jnp.int32(steps))
+            plgpu.barrier_wait(b1.at[slot])
+            curr_row = _dot_row(slot)
+            plgpu.commit_smem()
+            nxt = oy + jnp.int32(steps)
+
+            @pl.when(nxt < jnp.int32(side_p1))
+            def _pf_f1():
+                plgpu.copy_gmem_to_smem(
+                    f1_g.at[b_i, ys + nxt, pl.ds(xs, side_p1), :],
+                    f1_s.at[slot],
+                    b1.at[slot],
+                )
+
+            base_k = dy_i * jnp.int32(side)
+            for dx_i in range(side):
+                out_s[base_k + jnp.int32(dx_i)] = (
+                    w00 * prev_row[dx_i]
+                    + w01 * prev_row[dx_i + 1]
+                    + w10 * curr_row[dx_i]
+                    + w11 * curr_row[dx_i + 1]
+                )
+            return curr_row
+
+        _ = jax.lax.fori_loop(jnp.int32(0), jnp.int32(side), _dy_body, row0)
+        for pad_k in range(K, K_pad):
+            out_s[pad_k] = jnp.float32(0.0)
+        plgpu.commit_smem()
+        plgpu.copy_smem_to_gmem(out_s, out_g.at[p, :])
+        plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+
+    out_p = plgpu.kernel(
+        corr_tma_kern,
+        out_type=jax.ShapeDtypeStruct((n_pix, K_pad), jnp.float32),
+        grid=(n_pix,),
+        grid_names=("p",),
+        scratch_types=(
+            plgpu.SMEM((C_pad,), jnp.float32),
+            plgpu.SMEM((steps, side_p1, C_pad), jnp.float32),
+            plgpu.SMEM((4,), jnp.int32),
+            plgpu.SMEM((4,), jnp.float32),
+            plgpu.SMEM((K_pad,), jnp.float32),
+            plgpu.Barrier(num_arrivals=1),
+            plgpu.Barrier(num_arrivals=1, num_barriers=steps),
+            plgpu.Barrier(num_arrivals=1),
+            plgpu.Barrier(num_arrivals=1),
+        ),
+        compiler_params=plgpu.CompilerParams(
+            lowering_semantics=plgpu.LoweringSemantics.Warpgroup,
+            reduction_scratch_bytes=6144,
+        ),
+        interpret=interpret,
+    )(f0_flat, f1_pad, meta_i, meta_w)
+    out_nhwc = out_p[:, :K].reshape(B, H, W, K)
+    return out_nhwc if nhwc else jnp.transpose(out_nhwc, (0, 3, 1, 2))
+
+
+def mosaic_tma_mvs_bilateral_precompute(
+    ref_gray_c: jnp.ndarray,
+    radius: int,
+    step: int,
+    sigma_spatial: float,
+    sigma_color: float,
+    *,
+    interpret: Any = None,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """TMA async-prefetched SMEM-resident two-pass bilateral reference pre-whitening (Hopper/Blackwell).
+
+    Issues ``side`` asynchronous 2D TMA loads to stage all parity-split reference patch rows
+    into SMEM **once** per CTA; Pass 1 computes bilateral normalization & variance as rows
+    arrive, and Pass 2 reads 100% from SMEM (zero second-pass HBM reads) and flushes FP16
+    ``w_norm`` and ``w_rhat`` tiles via bulk TMA stores.
+    """
+    H, W = int(ref_gray_c.shape[0]), int(ref_gray_c.shape[1])
+    W_pad = W + (W % 2)
+    W_half = W_pad // 2
+    r = int(radius)
+    st = int(step)
+    coords_1d = [i * st for i in range(-r, r + 1)]
+    side = len(coords_1d)
+    max_off = r * st
+    max_col_off = (max_off + 1) // 2 + 1
+    col_pad = max(16, ((max_col_off + 15) // 16) * 16)
+    pad_x = 2 * col_pad
+    tw_half = 128 + 2 * col_pad
+    W_half_128 = ((W_half + 127) // 128) * 128
+    extra_cols = W_half_128 - W_half
+    n_ct = W_half_128 // 128
+
+    # Edge-pad full image by even 2*col_pad BEFORE even/odd split so odd-dx boundary taps are exact
+    ref_f = ref_gray_c.astype(jnp.float32)
+    right_pad_x = pad_x + (W_pad - W) + 2 * extra_cols
+    ref_pad = jnp.pad(ref_f, ((max_off, max_off), (pad_x, right_pad_x)), mode="edge")
+    # Shape: (H + 2*max_off, 2, W_half_128 + 2*col_pad) -> each row is a contiguous (2, tw_half) TMA box
+    ref_rows = jnp.stack([ref_pad[:, 0::2], ref_pad[:, 1::2]], axis=1)
+
+    sig_params = jnp.asarray(
+        [
+            1.0 / (2.0 * sigma_spatial * sigma_spatial),
+            1.0 / (2.0 * sigma_color * sigma_color),
+            0.0,
+            0.0,
+        ],
+        dtype=jnp.float32,
+    )
+    dx_info = tuple((dx % 2 == 0, dx // 2, float(dx * dx)) for dx in coords_1d)
+    dy_info = tuple((int(dy), float(dy * dy)) for dy in coords_1d)
+
+    def mvs_bilat_tma_kern(
+        ref_g, sig_g, wn_g, wrh_g, ok_g, patch_s, sig_s, wn_s, wrh_s, ok_s, row_bar, sig_bar
+    ):
+        c = jax.lax.axis_index("c")
+        y = jax.lax.axis_index("y")
+        ct = jax.lax.axis_index("ct")
+        col_base = ct * jnp.int32(128)
+        p = jnp.bitwise_and(y + c, jnp.int32(1))
+
+        plgpu.copy_gmem_to_smem(sig_g.at[:], sig_s, sig_bar)
+        for r_i, (dy_val, _dy2) in enumerate(dy_info):
+            ry = y + jnp.int32(max_off + dy_val)
+            plgpu.copy_gmem_to_smem(
+                ref_g.at[ry, :, pl.ds(col_base, tw_half)],
+                patch_s.at[r_i],
+                row_bar.at[r_i],
+            )
+        plgpu.barrier_wait(sig_bar)
+        inv_2ss2 = sig_s[0]
+        inv_2sc2 = sig_s[1]
+
+        # Wait on center row first to get reference pixel intensities
+        plgpu.barrier_wait(row_bar.at[r])
+        p_is_even = jnp.broadcast_to(p == jnp.int32(0), (128,))
+        ref_c = jnp.where(
+            p_is_even,
+            patch_s[r, 0, pl.ds(col_pad, 128)],
+            patch_s[r, 1, pl.ds(col_pad, 128)],
+        )
+
+        def _load_smem_tap(r_idx: int, dx_even: bool, dx_half: int):
+            if dx_even:
+                off = col_pad + dx_half
+                return jnp.where(
+                    p_is_even,
+                    patch_s[r_idx, 0, pl.ds(off, 128)],
+                    patch_s[r_idx, 1, pl.ds(off, 128)],
+                )
+            return jnp.where(
+                p_is_even,
+                patch_s[r_idx, 1, pl.ds(col_pad + dx_half, 128)],
+                patch_s[r_idx, 0, pl.ds(col_pad + dx_half + 1, 128)],
+            )
+
+        z128 = jnp.zeros((128,), dtype=jnp.float32)
+        o128 = jnp.ones((128,), dtype=jnp.float32)
+        w_sum = z128
+        sum_wd = z128
+        sum_wd2 = z128
+
+        # Pass 1: overlap remaining TMA row arrivals with bilateral accumulation
+        for r_i, (_dy_val, dy2_f) in enumerate(dy_info):
+            if r_i != r:
+                plgpu.barrier_wait(row_bar.at[r_i])
+            for dx_even, dx_half, dx2_f in dx_info:
+                rp = _load_smem_tap(r_i, dx_even, dx_half)
+                diff = rp - ref_c
+                d2 = jnp.float32(dy2_f + dx2_f)
+                wb = jnp.exp(-(d2 * inv_2ss2 + (diff * diff) * inv_2sc2))
+                w_sum = w_sum + wb
+                wd = wb * diff
+                sum_wd = sum_wd + wd
+                sum_wd2 = sum_wd2 + wd * diff
+
+        eps_w = jnp.full((128,), 1e-8, dtype=jnp.float32)
+        w_sum_safe = jnp.where(w_sum > eps_w, w_sum, eps_w)
+        inv_w_sum = o128 / w_sum_safe
+        mu_d = sum_wd * inv_w_sum
+        var_raw = sum_wd2 * inv_w_sum - mu_d * mu_d
+        var_r = jnp.where(var_raw > z128, var_raw, z128)
+        ref_ok = var_r >= jnp.full((128,), 1e-6, dtype=jnp.float32)
+        eps_v = jnp.full((128,), 1e-10, dtype=jnp.float32)
+        var_safe = jnp.where(var_r > eps_v, var_r, eps_v)
+        inv_std_r = jnp.where(ref_ok, jax.lax.rsqrt(var_safe), z128)
+
+        ok_s[:] = jnp.where(ref_ok, o128, z128)
+
+        # Pass 2: 100% SMEM-resident (zero GMEM reads!) -> FP16 staging -> bulk TMA stores
+        for r_i, (_dy_val, dy2_f) in enumerate(dy_info):
+            for c_i, (dx_even, dx_half, dx2_f) in enumerate(dx_info):
+                rp = _load_smem_tap(r_i, dx_even, dx_half)
+                diff = rp - ref_c
+                d2 = jnp.float32(dy2_f + dx2_f)
+                wb = jnp.exp(-(d2 * inv_2ss2 + (diff * diff) * inv_2sc2))
+                wn = wb * inv_w_sum
+                wrh = wn * (diff - mu_d) * inv_std_r
+                wn_s[r_i, c_i, :] = wn.astype(jnp.float16)
+                wrh_s[r_i, c_i, :] = wrh.astype(jnp.float16)
+
+        plgpu.commit_smem()
+        plgpu.copy_smem_to_gmem(ok_s, ok_g.at[c, y, pl.ds(col_base, 128)])
+        for r_i in range(side):
+            for c_i in range(side):
+                plgpu.copy_smem_to_gmem(
+                    wn_s.at[r_i, c_i], wn_g.at[c, r_i, c_i, y, pl.ds(col_base, 128)]
+                )
+                plgpu.copy_smem_to_gmem(
+                    wrh_s.at[r_i, c_i], wrh_g.at[c, r_i, c_i, y, pl.ds(col_base, 128)]
+                )
+        plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+
+    wn_p, wrh_p, ok_p = plgpu.kernel(
+        mvs_bilat_tma_kern,
+        out_type=(
+            jax.ShapeDtypeStruct((2, side, side, H, W_half_128), jnp.float16),
+            jax.ShapeDtypeStruct((2, side, side, H, W_half_128), jnp.float16),
+            jax.ShapeDtypeStruct((2, H, W_half_128), jnp.float32),
+        ),
+        grid=(2, H, n_ct),
+        grid_names=("c", "y", "ct"),
+        scratch_types=(
+            plgpu.SMEM((side, 2, tw_half), jnp.float32),
+            plgpu.SMEM((4,), jnp.float32),
+            plgpu.SMEM((side, side, 128), jnp.float16),
+            plgpu.SMEM((side, side, 128), jnp.float16),
+            plgpu.SMEM((128,), jnp.float32),
+            plgpu.Barrier(num_arrivals=1, num_barriers=side),
+            plgpu.Barrier(num_arrivals=1),
+        ),
+        compiler_params=plgpu.CompilerParams(
+            lowering_semantics=plgpu.LoweringSemantics.Warpgroup,
+        ),
+        interpret=interpret,
+    )(ref_rows, sig_params)
+    return (
+        wn_p[:, :, :, :, :W_half],
+        wrh_p[:, :, :, :, :W_half],
+        ok_p[:, :, :W_half] > jnp.float32(0.5),
+    )

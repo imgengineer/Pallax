@@ -152,24 +152,25 @@ End-to-end throughput benchmarks below were measured back-to-back in isolated su
 
 | Pipeline Stage | Pallax Fresh Warm Disk (Mosaic Inc / Glob) | Pallax Steady Mosaic (Inc / Glob+Both) | Pallax Steady CuTe (Inc / Glob+Both) | Official COLMAP 4.2.1 CUDA (A100, 3-run med) | A100 Steady vs COLMAP |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| **Feature Extraction (SIFT)** | 0.896 s / 0.903 s | 0.104 s / **0.103 s** *(best `0.094 s`)* | **0.103 s** / **0.103 s** *(best `0.095 s`)* | 1.068 s *(CUDA)* | **10.4× faster** |
-| **Matching + Verification (QR/Jacobi + `plgpu.mma`)** | 0.480 s / 0.485 s | 0.102 s / **0.093 s** *(best `0.088 s`)* | 0.098 s / **0.093 s** *(best `0.089 s`)* | 0.155 s *(CUDA)* | **1.67× faster** |
-| **Incremental SfM (incl. BA)** | 0.649 s / — | 0.383 s *(best `0.374 s`)* / — | **0.366 s** *(best `0.359 s`)* / — | 4.533 s *(Ceres C++)* | **12.4× faster** |
-| **Global SfM (GLOMAP)** | — / 0.445 s | — / 0.234 s *(best `0.223 s`)* | — / **0.203 s** *(best `0.203 s`)* | 3.500 s *(GLOMAP C++)* | **17.2× faster** |
-| **Image Undistortion (RGB cache + async I/O)** | 0.051 s / 0.046 s | 0.027 s / **0.024 s** *(best `0.021 s`)* | **0.024 s** / **0.024 s** | 0.770 s | **32.1× faster** |
-| **PatchMatch MVS (8×16 2D CTA 64b Quad)** | 0.327 s / 0.321 s | 0.153 s / **0.144 s** *(best `0.142 s`)* | 0.147 s / **0.144 s** | 11.769 s *(CUDA)* | **81.7× faster** |
-| **Stereo Fusion (zero-copy GPU-resident)** | 0.082 s / 0.083 s | 0.026 s / **0.025 s** | **0.025 s** / **0.025 s** | 0.490 s | **19.6× faster** |
-| **Poisson Meshing (`3D cuFFT`)** | 0.102 s / 0.116 s (+`0.105 s` Del) | 0.031 s / 0.035 s (+`0.162 s` Del) | **0.030 s** / 0.035 s (+`0.161 s` Del) | 6.871 s *(optimal `num_threads=8`)*† | **229× faster** *(`1,705×` vs default)* |
-| **Total End-to-End (Inc + Dense + Poisson)** | **3.15 s** *(shell wall `4.49 s`, CuTe `3.66 s`)* | **0.862 s** *(best `0.856 s`)* | **0.837 s** *(best `0.821 s`)* | **25.66 s** *(excl. mesh `18.79 s`)*† | **30.7× faster** *(warm disk `8.15×` / wall `5.71×`)* |
-| **Total End-to-End (Global + Dense + Both)** | **3.14 s** *(shell wall `4.48 s`, CuTe `3.48 s`)* | **0.852 s** *(best `0.825 s`)* | **0.799 s** *(best `0.790 s`)* | **24.62 s** *(Poisson only, no Del)*† | **30.8× faster** *(warm disk `7.84×` / wall `5.50×`)* |
+| **Feature Extraction (SIFT)** | 0.857 s / 0.964 s | 0.112 s / 0.110 s *(best `0.095 s`)* | 0.109 s / **0.106 s** *(best `0.099 s`)* | 1.068 s *(CUDA)* | **10.1× faster** |
+| **Matching + Verification (Fused Gather/Merge + Zero-HBM TC)** | 0.196 s / 0.196 s | 0.072 s / 0.073 s *(best `0.065 s`)* | 0.072 s / **0.068 s** *(best `0.066 s`)* | 0.155 s *(CUDA)* | **2.28× faster** |
+| **Incremental SfM (incl. BA + Single-CTA LDL^T)** | 0.411 s / — | 0.338 s *(best `0.321 s`)* / — | **0.326 s** *(best `0.325 s`)* / — | 4.533 s *(Ceres C++)* | **13.9× faster** |
+| **Global SfM (GLOMAP + Single-CTA LDL^T)** | — / 0.329 s | — / 0.229 s *(best `0.226 s`)* | — / **0.228 s** *(best `0.226 s`)* | 3.500 s *(GLOMAP C++)* | **15.4× faster** |
+| **Image Undistortion (RGB cache + async I/O)** | 0.043 s / 0.050 s | 0.034 s / **0.033 s** | 0.034 s / **0.033 s** | 0.770 s | **23.3× faster** |
+| **PatchMatch MVS (8×16 2D CTA 64b Quad)** | 0.234 s / 0.191 s | **0.148 s** / 0.149 s *(best `0.141 s`)* | 0.154 s / **0.148 s** *(best `0.144 s`)* | 11.769 s *(CUDA)* | **79.5× faster** |
+| **Stereo Fusion (zero-copy GPU-resident)** | 0.056 s / 0.058 s | **0.025 s** / 0.026 s | **0.025 s** / **0.025 s** | 0.490 s | **19.6× faster** |
+| **Surface Meshing (`3D cuFFT` Poisson / GPU TSDF)** | 0.056 s / 0.074 s (+`0.126 s` Del) | 0.032 s / 0.035 s (+`0.154 s` Del) | **0.030 s** / 0.034 s (+`0.152 s` Del) | 6.871 s *(optimal `num_threads=8`)*† | **229× faster** *(TSDF `0.028 s` = `245×`)* |
+| **Total End-to-End (Inc + Dense + Poisson)** | **2.14 s** CLI `run` *(shell wall `3.25 s`)* | **0.797 s** *(best `0.783 s`)* | **0.828 s** *(best **`0.772 s`**)* | **25.66 s** *(excl. mesh `18.79 s`)*† | **32.2× faster** *(warm `12.0×` / wall `7.89×`)* |
+| **Total End-to-End (Global + Dense + Both)** | **2.38 s** CLI `run` *(shell wall `3.52 s`)* | **0.834 s** *(best **`0.804 s`**)* | **0.837 s** *(best `0.810 s`)* | **24.62 s** *(Poisson only, no Del)*† | **29.5× faster** *(warm `10.4×` / wall `7.00×`)* |
+| **Total End-to-End (Global + Dense + GPU TSDF)** | **2.72 s** *(in-proc warm, 30/30 hits)* | **0.734 s** *(best **`0.661 s`**)* | **0.740 s** *(best `0.688 s`)* | **24.62 s** *(Poisson mesh)*† | **33.5× faster** *(best `37.2×`)* |
 
-> **† Fairness & Startup-Included Note**: On this 64-core server, Official COLMAP's default `PoissonMeshingOptions(num_threads=-1)` regresses to `51.16 s` (`70.17 s` Inc / `69.12 s` Global total) due to OpenMP oversubscription; above we report COLMAP's swept optimal `num_threads=8` (`6.871 s`) as a fair baseline. Even **including full startup/warmup wall-clock**: fresh warm-disk shell wall-clock is **`4.48–5.00 s`** (**5.1×–5.7× faster**, or **`3.84 s`** with `XLA_PYTHON_CLIENT_PREALLOCATE=false`); 5-scene `pallax batch` completes in **`9.43–9.54 s`** (**`1.89 s/scene`** amortized, **13.5× faster**); and resident `pallax serve` + `--worker` fresh CLI invocations finish in **`0.93–1.01 s`** (**25×–26× faster**).
+> **† Fairness & Startup-Included Note**: On this 64-core server, Official COLMAP's default `PoissonMeshingOptions(num_threads=-1)` regresses to `51.16 s` (`70.17 s` Inc / `69.12 s` Global total) due to OpenMP oversubscription; above we report COLMAP's swept optimal `num_threads=8` (`6.871 s`) as a fair baseline. Even **including full startup/warmup wall-clock**: fresh warm-disk CLI shell wall-clock is **`3.25–4.03 s`** (**6.1×–7.89× faster**, `PLXEXEC2` 31–32/32 manifest prefetch hits); 5-scene `pallax batch` completes in **`9.43–9.54 s`** (**`1.89 s/scene`** amortized, **13.5× faster**); and resident `pallax serve` (including multi-GPU `--gpus 0,1` pools) + `--worker` fresh CLI invocations finish in **`0.93–1.01 s`** (**25×–26× faster**).
 
 ### 2. Multi-Dataset Quantitative Accuracy ([`benchmarks/benchmark_accuracy_multi_dataset.py`](benchmarks/benchmark_accuracy_multi_dataset.py))
 
 | Dataset | Mode | Registered | 3D Points | Obs Reproj | GT ATE RMSE (Med) / vs COLMAP | GT Rot Med (Max) / vs COLMAP | Notes |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | --- |
-| **Sceaux Castle** *(11 imgs, A100 Dense)* | `Pallax` Inc / Glob | **11/11** / **11/11** | **5,503** / **5,371** | **0.549** / **0.548 px** | `0.17%R` / `0.18%R` vs COLMAP | `0.131°` (`0.29°`) / `0.124°` (`0.28°`) | Dense MVS: **53,663 vs 50,350** (`1.07×`), **F1@2% = 95.6%–95.7%** (Mosaic & CuTe match) |
+| **Sceaux Castle** *(11 imgs, A100 Dense)* | `Pallax` Inc / Glob | **11/11** / **11/11** | **5,545** / **5,350** | **0.552** / **0.547 px** | `0.17%R` / `0.18%R` vs COLMAP | `0.131°` (`0.29°`) / `0.124°` (`0.28°`) | Dense MVS: **53,885–56,345 vs 50,350** (`1.07–1.12×`), **F1@2% = 95.6%–95.7%** (exact Mosaic & CuTe parity) |
 | | Official COLMAP Inc / Glob | 11/11 / 11/11 | 4,037 / 3,955 | 0.741 / 0.764 px | — | — | |
 | **ETH3D `pipes`** *(14 imgs, Laser GT)* | `Pallax` Inc / Glob | **14/14** / **14/14** | 3,358 / 3,191 | **0.745** / **0.754 px** | **7.41 mm** (5.47) / **7.52 mm** (5.40) | **0.284°** (0.36°) / **0.287°** (0.37°) | Registers all 14 views (COLMAP Inc: 11/14); Glob beats COLMAP Glob (`7.94 mm`); Dense **F1@5cm = 78.0%** |
 | | Official COLMAP Inc / Glob | 11/14 / 14/14 | 1,106 / 1,144 | 0.790 / 0.848 px | 6.10 mm (3.79) / 7.94 mm (6.34) | 0.196° (0.23°) / 0.301° (0.36°) | |

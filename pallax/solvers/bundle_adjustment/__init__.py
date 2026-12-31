@@ -214,6 +214,8 @@ def _run_bundle_adjustment_core(
     N_cam_b = coarse_bucket_size(N_cam, min_bucket=4, factor=4)
 
     use_caspar = backend == "caspar"
+    linear_solver = str(cfg.linear_solver).strip().lower()
+    pcg_prec = str(cfg.pcg_preconditioner).strip().lower()
 
     elem_bytes = 8 if dtype == jnp.float64 else 4
     D_intr_est = (
@@ -225,22 +227,38 @@ def _run_bundle_adjustment_core(
     perm_img: Optional[np.ndarray] = None
     inv_perm_img: Optional[np.ndarray] = None
     compact_active = False
+    use_sparse_direct = (
+        (not use_caspar)
+        and (linear_solver in ("sparse_direct", "cudss"))
+        and (not has_intr)
+    )
     if use_caspar:
         N_pose_b = N_img_b
         use_cholesky = False
         use_matrix_free = False
         solver_mode = "caspar"
         has_intr_exec = has_intr
+    elif use_sparse_direct:
+        N_pose_b = N_img_b
+        use_cholesky = False
+        use_matrix_free = False
+        solver_mode = "sparse_direct"
+        has_intr_exec = False
     else:
         cand_pose_b = camera_bucket_size(max(N_var, 1)) if (0 < N_var < N_img) else N_img_b
         compact_active = cand_pose_b < N_img_b
         N_pose_b_tent = cand_pose_b if compact_active else N_img_b
         S_bytes = (6 * N_pose_b_tent + D_intr_est) ** 2 * elem_bytes
-        use_cholesky = (
-            (not cfg.matrix_free_jvp)
-            and (N_var <= cfg.dense_schur_max_cams)
-            and (S_bytes <= _BA_CHOLESKY_MAX_S_BYTES)
-        )
+        if linear_solver == "pcg":
+            use_cholesky = False
+        elif linear_solver == "cholesky":
+            use_cholesky = S_bytes <= _BA_CHOLESKY_MAX_S_BYTES
+        else:
+            use_cholesky = (
+                (not cfg.matrix_free_jvp)
+                and (N_var <= cfg.dense_schur_max_cams)
+                and (S_bytes <= _BA_CHOLESKY_MAX_S_BYTES)
+            )
         use_matrix_free = (not use_cholesky) and (cfg.matrix_free_jvp or M >= cfg.matrix_free_min_obs)
         solver_mode = "cholesky" if use_cholesky else ("pcg_matrix_free" if use_matrix_free else "pcg")
         if compact_active and not use_matrix_free:
@@ -263,6 +281,24 @@ def _run_bundle_adjustment_core(
         # On GPU, unify has_intr=True with masked-off inactive slots when D_intr==0 so
         # local_ba (fixed intrinsics) and global_ba (refined intrinsics) share ONE XLA executable!
         has_intr_exec = bool(has_intr or (on_gpu and not use_matrix_free))
+
+    want_two_level = (
+        (not use_cholesky)
+        and (not use_sparse_direct)
+        and (not compact_active or use_matrix_free or use_caspar)
+        and ((pcg_prec == "two_level" and N_img >= 4) or (pcg_prec == "auto" and N_img >= 512))
+    )
+    if want_two_level:
+        from .sparse_schur import compute_camera_clusters
+
+        max_cl = 12 if N_pts_b <= 131072 else 6
+        img_cluster_np, cluster_centroids_np, num_coarse_clusters = compute_camera_clusters(
+            Rs_init, ts_init, N_img, N_img_b, max_clusters=max_cl
+        )
+    else:
+        img_cluster_np = None
+        cluster_centroids_np = None
+        num_coarse_clusters = 0
     D_intr_b = coarse_bucket_size(max(D_intr, 1), min_bucket=4, factor=4) if has_intr_exec else 0
     mixed_precision_schur = bool(on_gpu and dtype == jnp.float64)
     elem_s_est = 4 if (mixed_precision_schur or dtype == jnp.float32) else 8
@@ -505,7 +541,82 @@ def _run_bundle_adjustment_core(
             is_brown_conrady,
             use_dense_intr_precond,
             np.bool_(cfg.caspar_adaptive_pcg_tol),
+            jax.device_put(img_cluster_np) if want_two_level else None,
+            jax.device_put(cluster_centroids_np) if want_two_level else None,
+            num_coarse_clusters,
         )
+    elif use_sparse_direct:
+        from .sparse_schur import run_sparse_direct_ba_lm
+
+        (
+            Rs_sd,
+            ts_sd,
+            pts_sd,
+            init_c_sd,
+            fin_c_sd,
+            init_r_sd,
+            fin_r_sd,
+            iters_sd,
+            sd_backend_used,
+        ) = run_sparse_direct_ba_lm(
+            Rs_init,
+            ts_init,
+            pts3d_init,
+            cam_init_np,
+            img_cam_indices,
+            obs_img_idx,
+            obs_pt_idx,
+            obs_xy,
+            active_pose_real,
+            obs_mask=obs_mask_real,
+            pose_prior_positions=pose_prior_positions if has_priors else None,
+            pose_prior_weights=pose_prior_weights if has_priors else None,
+            loss_type=cfg.loss_type,
+            loss_scale=cfg.loss_scale,
+            init_damping=cfg.init_damping,
+            min_damping=cfg.min_damping,
+            max_damping=cfg.max_damping,
+            tol_cost=cfg.tol_cost,
+            tol_step=cfg.tol_step,
+            max_iterations=cfg.max_iterations,
+            backend="cudss" if linear_solver == "cudss" else "auto",
+        )
+        solver_mode = f"sparse_direct_{sd_backend_used}"
+        obs_errors_sd: Optional[np.ndarray] = None
+        if return_obs_errors:
+            err_sd = _eval_obs_reproj_errors_jit(
+                jnp.asarray(Rs_sd, dtype=jnp.float64),
+                jnp.asarray(ts_sd, dtype=jnp.float64),
+                jnp.asarray(pts_sd, dtype=jnp.float64),
+                jnp.asarray(cam_init_np, dtype=jnp.float64),
+                jnp.asarray(obs_img_idx, dtype=jnp.int32),
+                jnp.asarray(img_cam_indices[obs_img_idx], dtype=jnp.int32),
+                jnp.asarray(obs_pt_idx, dtype=jnp.int32),
+                jnp.asarray(obs_xy, dtype=jnp.float64),
+                is_brown_conrady=is_brown_conrady,
+            )
+            obs_errors_sd = np.asarray(jax.device_get(err_sd), dtype=np.float64)
+        res_sd = BAResult(
+            Rs=Rs_sd,
+            ts=ts_sd,
+            pts3d=pts_sd,
+            cam_unified=cam_init_np.astype(np.float64, copy=False),
+            initial_cost=init_c_sd,
+            final_cost=fin_c_sd,
+            initial_rmse=init_r_sd,
+            final_rmse=fin_r_sd,
+            num_iterations=iters_sd,
+            solver_mode=solver_mode,
+            obs_errors=obs_errors_sd,
+        )
+        if return_device_arrays:
+            return res_sd, (
+                jnp.asarray(Rs_sd, dtype=dtype),
+                jnp.asarray(ts_sd, dtype=dtype),
+                jnp.asarray(pts_sd, dtype=dtype),
+                jnp.asarray(cam_init_np, dtype=dtype),
+            )
+        return res_sd
     elif use_matrix_free:
         (
             Rs_j,
@@ -574,6 +685,9 @@ def _run_bundle_adjustment_core(
             np.int32(N_cam_b),
             np.int32(cfg.pcg_max_iters),
             is_brown_conrady,
+            jax.device_put(img_cluster_np) if want_two_level else None,
+            jax.device_put(cluster_centroids_np) if want_two_level else None,
+            num_coarse_clusters,
         )
     else:
         pairs = (
@@ -670,6 +784,9 @@ def _run_bundle_adjustment_core(
             np.int32(n_pairs_real_val),
             use_sparse_schur,
             np.int32(N_pts),
+            jax.device_put(img_cluster_np) if want_two_level else None,
+            jax.device_put(cluster_centroids_np) if want_two_level else None,
+            num_coarse_clusters,
         )
 
     Rs_d, ts_d, pts_d, cam_u_d = ba_out[0], ba_out[1], ba_out[2], ba_out[3]

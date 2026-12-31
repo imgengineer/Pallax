@@ -75,7 +75,7 @@ Booleans accept `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off` (case-insensitiv
 | --- | --- |
 | `reconstruct` | End-to-end 3D reconstruction (extraction → matching → verification → sparse SfM → optional dense MVS & meshing; supports `--worker SOCK` zero-JAX client) |
 | `batch` | Reconstruct multiple scenes inside one warmed GPU process (`--manifest jobs.json` or `--scenes-dir DIR --output-dir DIR`) |
-| `serve` | Resident warm-GPU worker server over Unix socket (`--socket PATH`) or `--stdio` JSONL (plus `--ping` / `--shutdown`) |
+| `serve` | Resident warm-GPU worker server over Unix socket (`--socket PATH`) or `--stdio` JSONL (supports multi-GPU `--gpus 0,1` pool and `--ping` / `--shutdown`) |
 | `extract` | Feature extraction into workspace `database.db` (supports `--worker SOCK`) |
 | `match` | Feature matching and two-view geometric verification (supports `--worker SOCK`) |
 | `sfm` | Sparse Structure-from-Motion (`incremental` / `global` / `hierarchical`, supports `--worker SOCK`) |
@@ -100,16 +100,18 @@ pallax reconstruct \
   --images /path/to/images \
   --workspace /path/to/workspace \
   --mapper global \                  # incremental | global | hierarchical
-  --mesher both \                    # poisson | delaunay | both | none
+  --mesher both \                    # poisson | delaunay | both | tsdf | none
   --dense \                          # --dense or --no-dense
   --preset aliked_lg \               # optional named preset
   --masks /path/to/masks \           # optional mask directory
   --single-camera-per-folder \       # share intrinsics per subfolder
   --aot-cache ~/.cache/pallax_aot \  # optional .jaxaot bundle dir
-  --worker /tmp/pallax.sock \        # optional: zero-JAX dispatch to resident pallax serve (~1s E2E)
+  --worker /tmp/pallax.sock \        # optional: zero-JAX dispatch to resident pallax serve (~0.9–1.0s E2E)
   --save-config ws/config.json \     # save resolved JSON config
   -o sfm.shared_camera=true
 ```
+
+> Notable advanced overrides: `-o mvs.pyramid_levels=3` (coarse-to-fine multi-scale MVS), `-o sfm.global_ba.linear_solver=sparse_direct` (cuDSS / SciPy sparse-direct Schur solver), `-o sfm.global_ba.pcg_preconditioner=two_level` (two-level SE(3) cluster preconditioner), `-o loader.decoder=nvimgcodec` (hardware GPU JPEG decode with automatic OpenCV fallback).
 
 ### Multi-Scene Batch & Resident Worker: `batch` / `serve`
 
@@ -124,13 +126,14 @@ pallax batch \
 # Or supply an explicit JSON manifest with per-scene overrides
 pallax batch --manifest jobs.json --report batch_report.json
 
-# 2. Launch a resident warm-GPU worker (Unix socket or --stdio JSONL)
+# 2. Launch a resident warm-GPU worker (or multi-GPU pool via --gpus 0,1; also supports --stdio JSONL)
 pallax serve \
   --socket /tmp/pallax.sock \
+  --gpus 0,1 \
   --warmup-images /data/sample_scene/images \
   --mapper global --mesher both --dense &
 
-# 3. Dispatch fresh shell invocations with zero JAX import (~0.93–1.01s total shell wall-clock on A100)
+# 3. Dispatch fresh shell invocations with zero JAX import (multi-GPU pool auto-balances concurrent requests & batch shards)
 pallax serve --socket /tmp/pallax.sock --ping
 pallax reconstruct --worker /tmp/pallax.sock --images /data/scene1/images --workspace /data/ws1
 pallax serve --socket /tmp/pallax.sock --shutdown
@@ -142,7 +145,7 @@ pallax serve --socket /tmp/pallax.sock --shutdown
 pallax extract --images imgs --workspace ws --masks masks --single-camera-per-folder --sift.max_num_features 8192
 pallax match   --images imgs --workspace ws --match.mode vocab_tree --match.guided_matching 1
 pallax sfm     --images imgs --workspace ws --mapper global
-pallax dense   --images imgs --workspace ws --mesher poisson --masks masks --mvs.max_image_size 800
+pallax dense   --images imgs --workspace ws --mesher tsdf --masks masks --mvs.max_image_size 800
 ```
 
 ### `ba` (Standalone Bundle Adjustment)

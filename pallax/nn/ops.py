@@ -45,14 +45,51 @@ def gpu_fp16_tc_available() -> bool:
     return is_gpu_backend()
 
 
-def weight_np_dtype(use_fp16_tc: bool) -> np.dtype:
-    """Return host NumPy storage dtype matching ``use_fp16_tc``."""
-    return np.dtype(np.float16 if use_fp16_tc else np.float32)
+def gpu_bf16_tc_available() -> bool:
+    """Return True when the primary JAX device supports native hardware BF16 Tensor Cores (sm_80+)."""
+    if not is_gpu_backend():
+        return False
+    from pallax.kernels.mosaic.runtime import get_gpu_compute_capability
+
+    cc = get_gpu_compute_capability()
+    return cc is not None and cc >= (8, 0)
 
 
-def weight_jax_dtype(use_fp16_tc: bool) -> jnp.dtype:
-    """Return JAX storage dtype matching ``use_fp16_tc``."""
-    return jnp.float16 if use_fp16_tc else jnp.float32
+def resolve_tc_dtype(
+    use_fp16_tc: bool,
+    *,
+    prefer_bf16: Optional[bool] = None,
+) -> jnp.dtype:
+    """Resolve Tensor Core compute dtype: BF16 on Ampere/Hopper/Blackwell (sm_80+), FP16 on Turing, FP32 on CPU.
+
+    Honors ``PALLAX_NN_DTYPE`` (``"auto"``, ``"bf16"``, ``"fp16"``, ``"fp32"``) when set.
+    """
+    import os
+
+    if not use_fp16_tc:
+        return jnp.float32
+    env = os.environ.get("PALLAX_NN_DTYPE", "").strip().lower()
+    if env == "fp32":
+        return jnp.float32
+    if env == "fp16":
+        return jnp.float16
+    if env == "bf16":
+        return jnp.bfloat16 if gpu_bf16_tc_available() else jnp.float16
+    want_bf16 = gpu_bf16_tc_available() if prefer_bf16 is None else (bool(prefer_bf16) and gpu_bf16_tc_available())
+    return jnp.bfloat16 if want_bf16 else jnp.float16
+
+
+def weight_np_dtype(use_fp16_tc: bool, *, prefer_bf16: Optional[bool] = None) -> np.dtype:
+    """Return host NumPy/ml_dtypes storage dtype matching ``use_fp16_tc`` and architecture."""
+    dt = resolve_tc_dtype(use_fp16_tc, prefer_bf16=prefer_bf16)
+    if dt == jnp.bfloat16:
+        return np.dtype(jnp.bfloat16)
+    return np.dtype(np.float16 if dt == jnp.float16 else np.float32)
+
+
+def weight_jax_dtype(use_fp16_tc: bool, *, prefer_bf16: Optional[bool] = None) -> jnp.dtype:
+    """Return JAX storage dtype matching ``use_fp16_tc`` and architecture (BF16 on sm_80+, FP16 on sm_75)."""
+    return resolve_tc_dtype(use_fp16_tc, prefer_bf16=prefer_bf16)
 
 
 def is_jax_array(x: Any) -> bool:
@@ -482,10 +519,11 @@ def iter_async_device_get(
 
 
 def tc_matmul(a: jnp.ndarray, b: jnp.ndarray, use_fp16_tc: bool) -> jnp.ndarray:
-    """FP16 Tensor Core matmul with FP32 accumulation (universal across sm_75..sm_100a)."""
+    """Tensor Core matmul with FP32 accumulation (native BF16 on sm_80+, FP16 on sm_75)."""
     if use_fp16_tc:
-        a_h = a if a.dtype == jnp.float16 else a.astype(jnp.float16)
-        b_h = b if b.dtype == jnp.float16 else b.astype(jnp.float16)
+        dt = b.dtype if b.dtype in (jnp.bfloat16, jnp.float16) else resolve_tc_dtype(True)
+        a_h = a if a.dtype == dt else a.astype(dt)
+        b_h = b if b.dtype == dt else b.astype(dt)
         return jnp.matmul(a_h, b_h, preferred_element_type=jnp.float32)
     return jnp.matmul(
         a.astype(jnp.float32), b.astype(jnp.float32), precision=jax.lax.Precision.HIGHEST
@@ -540,14 +578,15 @@ def conv2d_nhwc(
     groups: int = 1,
     use_fp16_tc: bool = False,
 ) -> jnp.ndarray:
-    """NHWC 2D convolution supporting integer/string padding, groups, and FP16 Tensor Cores."""
+    """NHWC 2D convolution supporting integer/string padding, groups, and BF16/FP16 Tensor Cores."""
     if isinstance(pad, str):
         padding: str | Tuple[Tuple[int, int], Tuple[int, int]] = pad
     else:
         padding = ((pad, pad), (pad, pad)) if pad > 0 else ((0, 0), (0, 0))
     if use_fp16_tc:
-        x_in = x if x.dtype == jnp.float16 else x.astype(jnp.float16)
-        w_in = w_hwio if w_hwio.dtype == jnp.float16 else w_hwio.astype(jnp.float16)
+        dt = w_hwio.dtype if w_hwio.dtype in (jnp.bfloat16, jnp.float16) else resolve_tc_dtype(True)
+        x_in = x if x.dtype == dt else x.astype(dt)
+        w_in = w_hwio if w_hwio.dtype == dt else w_hwio.astype(dt)
         y = jax.lax.conv_general_dilated(
             x_in,
             w_in,

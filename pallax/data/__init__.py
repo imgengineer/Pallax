@@ -13,8 +13,11 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "UndistortImageSample": ("pallax.data.dataloader", "UndistortImageSample"),
     "camera_group_key": ("pallax.data.exif", "camera_group_key"),
     "decode_image_opencv": ("pallax.data.dataloader", "decode_image_opencv"),
+    "decode_images_gpu_batch": ("pallax.data.gpu_decode", "decode_images_gpu_batch"),
     "decode_mask_opencv": ("pallax.data.dataloader", "decode_mask_opencv"),
+    "gpu_hardware_decode_available": ("pallax.data.gpu_decode", "gpu_hardware_decode_available"),
     "has_grain": ("pallax.data.dataloader", "has_grain"),
+    "has_nvimgcodec": ("pallax.data.gpu_decode", "has_nvimgcodec"),
     "has_opencv": ("pallax.data.dataloader", "has_opencv"),
     "iter_feature_images": ("pallax.data.dataloader", "iter_feature_images"),
     "iter_undistort_images": ("pallax.data.dataloader", "iter_undistort_images"),
@@ -24,6 +27,6 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "wgs84_to_enu": ("pallax.data.exif", "wgs84_to_enu"),
 }
 
-__getattr__, __dir__ = make_lazy_loader(__name__, _LAZY_EXPORTS, globals(), submodules=("dataloader", "exif",))
+__getattr__, __dir__ = make_lazy_loader(__name__, _LAZY_EXPORTS, globals(), submodules=("dataloader", "exif", "gpu_decode"))
 
 __all__ = sorted(_LAZY_EXPORTS)

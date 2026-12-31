@@ -8,7 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import jax
 import numpy as np
@@ -16,35 +16,7 @@ import numpy as np
 from pallax.config import ALIKEDLightGlueConfig, MatchConfig, PipelineConfig
 from pallax.data.dataloader import iter_feature_images, list_image_paths
 from pallax.data.exif import camera_group_key
-from pallax.dense.fusion import FusedPointCloud, fuse_dense_views
-from pallax.dense.meshing import (
-    TriangleMesh,
-    _finish_delaunay_from_prep,
-    _prepare_delaunay_triangulation,
-    count_meshable_points,
-    poisson_surface_reconstruction,
-)
-from pallax.dense.mvs import (
-    DenseViewEstimate,
-    run_patchmatch_mvs,
-    select_source_views_and_depth_ranges,
-    write_dense_maps,
-)
-from pallax.features.matching import generate_image_pairs, match_image_pairs_gpu
-from pallax.features.sift import (
-    ImageFeatures,
-    ImageMeta,
-    SiftQueue,
-    load_image_metas,
-)
 from pallax.geometry.camera import Camera
-from pallax.geometry.two_view import TwoViewGeometry, verify_image_pairs_batch
-from pallax.geometry.undistort import (
-    UndistortedView,
-    prepare_undistorted_export,
-    undistort_reconstruction,
-    write_undistorted_workspace,
-)
 from pallax.io.colmap import (
     Reconstruction,
     _atomic_write_text as _atomic_write_text,
@@ -52,23 +24,19 @@ from pallax.io.colmap import (
     write_ply,
     write_reconstruction,
 )
-from pallax.io.database import ColmapDatabase, PosePrior, rebuild_database
-from pallax.kernels.distributed import (
-    num_devices,
-    sharded_extract_sift_batch,
-    sharded_match_pairs_batch,
-    sharded_patchmatch_mvs,
-    sharded_verify_two_view_batch,
-)
+from pallax.kernels.exec_cache import begin_exec_cache_session, end_exec_cache_session
 from pallax.kernels.runtime import configure_jax_runtime
-from pallax.solvers.global_sfm import (
-    GlobalSfMConfig,
-    GlobalSfMMapper,
-    convert_pose_priors_to_cartesian,
-)
-from pallax.solvers.hierarchical import HierarchicalSfMConfig, run_hierarchical_sfm
-from pallax.solvers.sfm import IncrementalSfMMapper, reconstruct_multiple_models
 from pallax.types import x64_context
+
+if TYPE_CHECKING:
+    from pallax.dense.fusion import FusedPointCloud
+    from pallax.dense.meshing import TriangleMesh
+    from pallax.dense.mvs import DenseViewEstimate
+    from pallax.features.sift import ImageFeatures, ImageMeta
+    from pallax.geometry.two_view import TwoViewGeometry
+    from pallax.geometry.undistort import UndistortedView
+    from pallax.solvers.global_sfm import GlobalSfMConfig
+    from pallax.solvers.hierarchical import HierarchicalSfMConfig
 
 
 def _sanitize_json_value(obj: object) -> object:
@@ -204,6 +172,9 @@ def _load_stored_features(
     run_matching: bool,
     run_sparse: bool,
 ) -> _Frontend:
+    from pallax.features.sift import load_image_metas
+    from pallax.io.database import ColmapDatabase
+
     with ColmapDatabase(db_path, read_only=True) as db:
         images = db.read_images(image_names)
         if len(images) < 2:
@@ -261,6 +232,8 @@ def _extract_features(
     verbose: bool = True,
 ) -> _Frontend:
     """Stage 1 (+1b): Stream images via Grain/OpenCV, build cameras, and extract features."""
+    from pallax.features.sift import ImageMeta, SiftQueue
+
     t0 = time.perf_counter()
     cameras: Dict[int, Camera] = {}
     image_metas: Dict[int, ImageMeta] = {}
@@ -292,6 +265,8 @@ def _extract_features(
     camera_ids = {}
     stored_gravity: Optional[Dict[int, np.ndarray]] = None
     if not run_matching and db_path.is_file():
+        from pallax.io.database import ColmapDatabase
+
         with ColmapDatabase(db_path, read_only=True) as db:
             cameras = db.read_cameras()
             for iid, (name, cid) in db.read_images().items():
@@ -348,6 +323,8 @@ def _extract_features(
                 emit=features.__setitem__,
             )
         else:
+            from pallax.kernels.distributed import sharded_extract_sift_batch
+
             sift_bs = max(4, 2 * n_dev)
             streaming_queue = _StreamingBatchExtractorQueue(
                 batch_size=sift_bs,
@@ -451,6 +428,8 @@ def _extract_features(
         t_rm = time.perf_counter()
         rm_pairs = None
         if match_cfg.mode in ("sequential", "spatial"):
+            from pallax.features.matching import generate_image_pairs
+
             rm_pairs = generate_image_pairs(sorted(dino_rgb_map.keys()), config=match_cfg, pose_priors=pose_priors)
         features, romav2_raw_matches, global_descriptors = extract_and_match_romav2_collection(
             dino_rgb_map,
@@ -519,6 +498,9 @@ def _stage_match_and_verify(
     data: _Frontend, mode: str, cfg: PipelineConfig, n_dev: int, timings: Dict[str, float], *, verbose: bool,
 ) -> Tuple[List[Tuple[int, int]], Dict[Tuple[int, int], np.ndarray], Dict[Tuple[int, int], TwoViewGeometry]]:
     """Stage 2 & 3: Feature matching and geometric two-view verification."""
+    from pallax.features.matching import generate_image_pairs, match_image_pairs_gpu
+    from pallax.geometry.two_view import verify_image_pairs_batch
+
     features, match_cfg = data.features, data.match
     t0 = time.perf_counter()
     if mode == "romav2":
@@ -550,6 +532,8 @@ def _stage_match_and_verify(
             raw_matches = matcher.match_pairs_gpu(features, pairs, min_num_matches=match_cfg.min_num_matches)
             timings["lightglue_matching"] = time.perf_counter() - t0
         elif n_dev > 1 and match_cfg.mode in ("exhaustive", "dino"):
+            from pallax.kernels.distributed import sharded_match_pairs_batch
+
             raw_matches = sharded_match_pairs_batch(features, pairs, config=match_cfg)
         else:
             raw_matches = match_image_pairs_gpu(features, pairs, config=match_cfg)
@@ -562,7 +546,12 @@ def _stage_match_and_verify(
         )
 
     t0 = time.perf_counter()
-    verify = sharded_verify_two_view_batch if n_dev > 1 else verify_image_pairs_batch
+    if n_dev > 1:
+        from pallax.kernels.distributed import sharded_verify_two_view_batch
+
+        verify = sharded_verify_two_view_batch
+    else:
+        verify = verify_image_pairs_batch
     two_view_geoms = verify(
         features,
         raw_matches,
@@ -590,6 +579,8 @@ def _reuse_pairs(
     n_matched = n_verified = 0
     geometries = {}
     if db_path.is_file():
+        from pallax.io.database import ColmapDatabase
+
         ids = data.images.keys()
         with ColmapDatabase(db_path, read_only=True) as db:
             if run_extraction:
@@ -652,6 +643,8 @@ def _save_database(
     run_matching: bool,
     store_pose: bool,
 ) -> None:
+    from pallax.io.database import ColmapDatabase, PosePrior, rebuild_database
+
     # Partial runs keep unrelated images, pose priors, and rig data in the original database.
     partial = db_path.is_file() and not (run_extraction and run_matching)
     with (ColmapDatabase(db_path) if partial else rebuild_database(db_path)) as db:
@@ -699,12 +692,18 @@ def _stage_reconstruct_sparse(
     t0 = time.perf_counter()
     cameras, image_metas, features = data.cameras, data.images, data.features
     pose_priors = data.priors
-    cart_priors = (convert_pose_priors_to_cartesian(pose_priors) or None) if (run_sparse and pose_priors) else None
+    cart_priors = None
+    if run_sparse and pose_priors:
+        from pallax.solvers.global_sfm import convert_pose_priors_to_cartesian
+
+        cart_priors = convert_pose_priors_to_cartesian(pose_priors) or None
     eff_gravity = gravity_dirs if gravity_dirs is not None else data.gravity_dirs
     if not run_sparse:
         rec = Reconstruction(cameras=dict(cameras))
         all_recs = [rec]
     elif mapper_type == "global":
+        from pallax.solvers.global_sfm import GlobalSfMConfig, GlobalSfMMapper
+
         gcfg = global_config or GlobalSfMConfig.from_sfm(cfg.sfm)
         gmapper = GlobalSfMMapper(
             cameras,
@@ -720,6 +719,8 @@ def _stage_reconstruct_sparse(
             raise RuntimeError("GlobalSfM: no model could be initialized")
         rec = all_recs[0]
     elif mapper_type == "hierarchical":
+        from pallax.solvers.hierarchical import HierarchicalSfMConfig, run_hierarchical_sfm
+
         hcfg = hierarchical_config or HierarchicalSfMConfig(sfm_config=cfg.sfm)
         all_recs = run_hierarchical_sfm(
             cameras,
@@ -731,12 +732,16 @@ def _stage_reconstruct_sparse(
             verbose=verbose,
         )
         if not all_recs:
+            from pallax.solvers.sfm import IncrementalSfMMapper
+
             mapper = IncrementalSfMMapper(
                 cameras, image_metas, features, two_view_geoms, config=cfg.sfm, pose_priors=cart_priors
             )
             all_recs = [mapper.reconstruct(verbose=verbose)]
         rec = all_recs[0]
     else:
+        from pallax.solvers.sfm import IncrementalSfMMapper, reconstruct_multiple_models
+
         all_recs = reconstruct_multiple_models(
             cameras,
             image_metas,
@@ -785,7 +790,26 @@ def _stage_dense_and_mesh(
     Optional[TriangleMesh],
 ]:
     """Stages 5, 6 & 7: Undistortion, PatchMatch MVS, stereo fusion, and surface meshing."""
+    from pallax.dense.fusion import fuse_dense_views
+    from pallax.dense.meshing import (
+        _finish_delaunay_from_prep,
+        _prepare_delaunay_triangulation,
+        count_meshable_points,
+        poisson_surface_reconstruction,
+    )
+    from pallax.dense.mvs import (
+        run_patchmatch_mvs,
+        select_source_views_and_depth_ranges,
+        write_dense_maps,
+    )
     from pallax.dense.mvs.io import materialize_dense_estimates
+    from pallax.geometry.undistort import (
+        prepare_undistorted_export,
+        undistort_reconstruction,
+        write_undistorted_workspace,
+    )
+    if n_dev > 1:
+        from pallax.kernels.distributed import sharded_patchmatch_mvs
 
     dense_dir = ws_dir / "dense"
     t0 = time.perf_counter()
@@ -901,28 +925,46 @@ def _stage_dense_and_mesh(
         io_joined = False
         delaunay_joined = delaunay_prep_fut is None
         try:
-            if fused_cloud.xyz.shape[0] > 0 and mesher in ("poisson", "both"):
+            if fused_cloud.xyz.shape[0] > 0 and mesher in ("poisson", "both", "tsdf"):
                 n_valid_poisson = count_meshable_points(
                     fused_cloud.xyz, fused_cloud.normals, method="poisson", min_count=10
                 )
                 if n_valid_poisson >= 10:
                     t0 = time.perf_counter()
-                    poisson_mesh = poisson_surface_reconstruction(
-                        fused_cloud.xyz,
-                        fused_cloud.normals,
-                        rgb=fused_cloud.rgb,
-                        grid_resolution=128,
-                        out_ply=dense_dir / "meshed-poisson.ply",
-                    )
-                    timings["poisson_meshing"] = time.perf_counter() - t0
-                    if verbose:
-                        print(
-                            f"[Stage 7: Poisson Mesh] V={poisson_mesh.vertices.shape[0]:,}, "
-                            f"F={poisson_mesh.faces.shape[0]:,} in {timings['poisson_meshing']:.2f}s"
+                    if mesher == "tsdf":
+                        from pallax.dense.meshing import tsdf_surface_reconstruction
+
+                        poisson_mesh = tsdf_surface_reconstruction(
+                            fused_cloud.xyz,
+                            fused_cloud.normals,
+                            rgb=fused_cloud.rgb,
+                            grid_resolution=128,
+                            out_ply=dense_dir / "meshed-tsdf.ply",
                         )
+                        timings["tsdf_meshing"] = time.perf_counter() - t0
+                        if verbose:
+                            print(
+                                f"[Stage 7: TSDF Mesh] V={poisson_mesh.vertices.shape[0]:,}, "
+                                f"F={poisson_mesh.faces.shape[0]:,} in {timings['tsdf_meshing']:.2f}s"
+                            )
+                    else:
+                        poisson_mesh = poisson_surface_reconstruction(
+                            fused_cloud.xyz,
+                            fused_cloud.normals,
+                            rgb=fused_cloud.rgb,
+                            grid_resolution=128,
+                            out_ply=dense_dir / "meshed-poisson.ply",
+                        )
+                        timings["poisson_meshing"] = time.perf_counter() - t0
+                        if verbose:
+                            print(
+                                f"[Stage 7: Poisson Mesh] V={poisson_mesh.vertices.shape[0]:,}, "
+                                f"F={poisson_mesh.faces.shape[0]:,} in {timings['poisson_meshing']:.2f}s"
+                            )
                 elif verbose:
                     print(
-                        f"[Stage 7: Poisson Mesh] Skipped: only {n_valid_poisson} valid oriented points (< 10)"
+                        f"[Stage 7: {'TSDF' if mesher == 'tsdf' else 'Poisson'} Mesh] "
+                        f"Skipped: only {n_valid_poisson} valid oriented points (< 10)"
                     )
 
             if delaunay_prep_fut is not None:
@@ -989,9 +1031,9 @@ def run_colmap_pipeline(
             f"Unknown mapper_type '{mapper_type}'. Expected one of: incremental, global, hierarchical"
         )
     mesher_norm = str(mesher).strip().lower()
-    if mesher_norm not in ("poisson", "delaunay", "both", "none"):
+    if mesher_norm not in ("poisson", "delaunay", "tsdf", "both", "none"):
         raise ValueError(
-            f"Unknown mesher '{mesher}'. Expected one of: poisson, delaunay, both, none"
+            f"Unknown mesher '{mesher}'. Expected one of: poisson, delaunay, tsdf, both, none"
         )
     if cfg.romav2.enabled and run_matching != run_extraction:
         raise ValueError("RoMa v2 jointly extracts and matches features. Enable or disable both stages together.")
@@ -1010,98 +1052,88 @@ def run_colmap_pipeline(
     t_total_start = time.perf_counter()
 
     with x64_context(cfg.sfm.global_ba.use_float64):
+        from pallax.kernels.distributed import num_devices
+
         n_dev = num_devices()
-        if verbose:
-            print(
-                f"[Pallax] Device={jax.devices()[0]} (x{n_dev}) | "
-                f"Mapper={mapper_norm} | Mesher={mesher_norm} | Workspace={ws_dir}"
-            )
-
-        existing_model = None
-        if cfg.run_dense and not run_sparse:
-            model_dir = ws_dir / "sparse" / "0"
-            existing_model = read_reconstruction(model_dir, binary=None)
-            if len(existing_model.images) < 2:
-                raise ValueError("Dense reconstruction requires at least two registered images in sparse/0")
-            missing_cams = sorted(
-                {im.camera_id for im in existing_model.images.values() if im.camera_id not in existing_model.cameras}
-            )
-            if missing_cams:
-                raise ValueError(f"Existing sparse/0 reconstruction references missing camera IDs: {missing_cams}")
-
-        cached_rgbs: Optional[Dict[int, np.ndarray]] = None
-        pending_sparse_recs: Optional[List[Reconstruction]] = None
-        if existing_model is not None and not (run_extraction or run_matching):
-            rec, all_recs = existing_model, [existing_model]
-            frontend_report = {
-                "num_input_images": len(rec.images),
-                "mean_keypoints_per_image": (
-                    float(np.mean([len(im.xys) for im in rec.images.values()])) if rec.images else 0.0
-                ),
-                "num_matched_pairs": 0,
-                "num_verified_pairs": 0,
-            }
-        else:
-            if run_extraction:
-                data = _extract_features(
-                    img_dir,
-                    image_names,
-                    db_path,
-                    mode,
-                    run_matching,
-                    cfg,
-                    n_dev,
-                    timings,
-                    run_sparse=run_sparse,
-                    camera_override=camera_override,
-                    mask_dir=mask_dir,
-                    single_camera_per_folder=single_camera_per_folder,
-                    verbose=verbose,
-                )
-            else:
-                data = _load_stored_features(
-                    db_path,
-                    img_dir,
-                    image_names,
-                    cfg,
-                    run_matching=run_matching,
-                    run_sparse=run_sparse,
+        profile_tag = (
+            f"{mapper_norm}:{mesher_norm}:{mode}:dense={int(cfg.run_dense)}:"
+            f"ext={int(run_extraction)}:m={int(run_matching)}:s={int(run_sparse)}"
+        )
+        preload_mods = ("scipy.spatial",) if (cfg.run_dense and mesher_norm in ("delaunay", "both")) else ()
+        exec_session = begin_exec_cache_session(profile_tag, preload_modules=preload_mods)
+        try:
+            if verbose:
+                print(
+                    f"[Pallax] Device={jax.devices()[0]} (x{n_dev}) | "
+                    f"Mapper={mapper_norm} | Mesher={mesher_norm} | Workspace={ws_dir}"
                 )
 
-            if run_matching:
-                pairs, matches, geometries = _stage_match_and_verify(data, mode, cfg, n_dev, timings, verbose=verbose)
-                n_matched, n_verified = len(matches), len(geometries)
-            else:
-                pairs, matches = [], {}
-                n_matched, n_verified, geometries = _reuse_pairs(
-                    db_path, data, run_extraction=run_extraction, run_sparse=run_sparse,
+            existing_model = None
+            if cfg.run_dense and not run_sparse:
+                model_dir = ws_dir / "sparse" / "0"
+                existing_model = read_reconstruction(model_dir, binary=None)
+                if len(existing_model.images) < 2:
+                    raise ValueError("Dense reconstruction requires at least two registered images in sparse/0")
+                missing_cams = sorted(
+                    {im.camera_id for im in existing_model.images.values() if im.camera_id not in existing_model.cameras}
                 )
-            frontend_report = _frontend_report(data, cfg, mode, n_matched, n_verified)
-            overlap_db = bool(
-                save_database and (run_extraction or run_matching) and run_sparse and existing_model is None
-            )
-            defer_sparse_export = bool(run_sparse and cfg.run_dense and existing_model is None)
-            if save_database and (run_extraction or run_matching) and not overlap_db:
-                _save_database(
-                    db_path,
-                    data,
-                    pairs,
-                    matches,
-                    geometries,
-                    run_extraction,
-                    run_matching,
-                    cfg.two_view.compute_relative_pose,
-                )
+                if missing_cams:
+                    raise ValueError(f"Existing sparse/0 reconstruction references missing camera IDs: {missing_cams}")
 
-            if existing_model is not None:
-                del pairs, matches
+            cached_rgbs: Optional[Dict[int, np.ndarray]] = None
+            pending_sparse_recs: Optional[List[Reconstruction]] = None
+            if existing_model is not None and not (run_extraction or run_matching):
                 rec, all_recs = existing_model, [existing_model]
-            elif overlap_db:
-                # Overlap SQLite database writes (pure CPU/disk) with GPU-accelerated sparse SfM;
-                # mappers deep-copy cameras and treat features/images/two_view_geoms as read-only.
-                with ThreadPoolExecutor(max_workers=1) as db_pool:
-                    db_fut = db_pool.submit(
-                        _save_database,
+                frontend_report = {
+                    "num_input_images": len(rec.images),
+                    "mean_keypoints_per_image": (
+                        float(np.mean([len(im.xys) for im in rec.images.values()])) if rec.images else 0.0
+                    ),
+                    "num_matched_pairs": 0,
+                    "num_verified_pairs": 0,
+                }
+            else:
+                if run_extraction:
+                    data = _extract_features(
+                        img_dir,
+                        image_names,
+                        db_path,
+                        mode,
+                        run_matching,
+                        cfg,
+                        n_dev,
+                        timings,
+                        run_sparse=run_sparse,
+                        camera_override=camera_override,
+                        mask_dir=mask_dir,
+                        single_camera_per_folder=single_camera_per_folder,
+                        verbose=verbose,
+                    )
+                else:
+                    data = _load_stored_features(
+                        db_path,
+                        img_dir,
+                        image_names,
+                        cfg,
+                        run_matching=run_matching,
+                        run_sparse=run_sparse,
+                    )
+
+                if run_matching:
+                    pairs, matches, geometries = _stage_match_and_verify(data, mode, cfg, n_dev, timings, verbose=verbose)
+                    n_matched, n_verified = len(matches), len(geometries)
+                else:
+                    pairs, matches = [], {}
+                    n_matched, n_verified, geometries = _reuse_pairs(
+                        db_path, data, run_extraction=run_extraction, run_sparse=run_sparse,
+                    )
+                frontend_report = _frontend_report(data, cfg, mode, n_matched, n_verified)
+                overlap_db = bool(
+                    save_database and (run_extraction or run_matching) and run_sparse and existing_model is None
+                )
+                defer_sparse_export = bool(run_sparse and cfg.run_dense and existing_model is None)
+                if save_database and (run_extraction or run_matching) and not overlap_db:
+                    _save_database(
                         db_path,
                         data,
                         pairs,
@@ -1111,6 +1143,43 @@ def run_colmap_pipeline(
                         run_matching,
                         cfg.two_view.compute_relative_pose,
                     )
+
+                if existing_model is not None:
+                    del pairs, matches
+                    rec, all_recs = existing_model, [existing_model]
+                elif overlap_db:
+                    # Overlap SQLite database writes (pure CPU/disk) with GPU-accelerated sparse SfM;
+                    # mappers deep-copy cameras and treat features/images/two_view_geoms as read-only.
+                    with ThreadPoolExecutor(max_workers=1) as db_pool:
+                        db_fut = db_pool.submit(
+                            _save_database,
+                            db_path,
+                            data,
+                            pairs,
+                            matches,
+                            geometries,
+                            run_extraction,
+                            run_matching,
+                            cfg.two_view.compute_relative_pose,
+                        )
+                        rec, all_recs = _stage_reconstruct_sparse(
+                            ws_dir,
+                            data,
+                            geometries,
+                            cfg,
+                            timings,
+                            mapper_type=mapper_norm,
+                            run_sparse=run_sparse,
+                            global_config=global_config,
+                            hierarchical_config=hierarchical_config,
+                            gravity_dirs=gravity_dirs,
+                            defer_export=defer_sparse_export,
+                            verbose=verbose,
+                        )
+                        db_fut.result()
+                    del pairs, matches
+                else:
+                    del pairs, matches
                     rec, all_recs = _stage_reconstruct_sparse(
                         ws_dir,
                         data,
@@ -1125,132 +1194,116 @@ def run_colmap_pipeline(
                         defer_export=defer_sparse_export,
                         verbose=verbose,
                     )
-                    db_fut.result()
-                del pairs, matches
-            else:
-                del pairs, matches
-                rec, all_recs = _stage_reconstruct_sparse(
+
+                if defer_sparse_export and len(rec.images) >= 2:
+                    pending_sparse_recs = all_recs
+                elif defer_sparse_export:
+                    for m_idx, model_rec in enumerate(all_recs):
+                        write_reconstruction(
+                            model_rec,
+                            ws_dir / "sparse" / str(m_idx),
+                            binary=cfg.export_binary,
+                            text=cfg.export_text,
+                        )
+
+                # Harvest eligible Stage-1 decoded RGBs (bounded <= 2 GiB) before freeing frontend data
+                # so Stage 5 undistortion skips redundant disk JPEG decoding when resolution suffices.
+                cached_rgbs = None
+                if cfg.run_dense and len(rec.images) >= 2:
+                    mvs_decode_max = int(round(cfg.mvs.max_image_size * 1.45)) if cfg.mvs.max_image_size > 0 else 0
+                    cand_rgbs: Dict[int, np.ndarray] = {}
+                    total_bytes = 0
+                    max_cache_bytes = 2 * 1024**3
+                    for iid, reg_img in rec.images.items():
+                        meta = data.images.get(iid)
+                        if meta is None or meta.rgb is None:
+                            continue
+                        rgb_arr = meta.rgb
+                        if rgb_arr.ndim != 3 or rgb_arr.shape[2] != 3:
+                            continue
+                        h_c, w_c = int(rgb_arr.shape[0]), int(rgb_arr.shape[1])
+                        cam = rec.cameras.get(reg_img.camera_id)
+                        if mvs_decode_max > 0:
+                            orig_max = max(int(cam.width), int(cam.height)) if cam is not None else max(w_c, h_c)
+                            needed = min(orig_max, mvs_decode_max)
+                            if max(w_c, h_c) + 1 < needed:
+                                continue
+                        elif cam is not None and (w_c != int(cam.width) or h_c != int(cam.height)):
+                            continue
+                        n_b = int(rgb_arr.nbytes)
+                        if total_bytes + n_b > max_cache_bytes:
+                            break
+                        cand_rgbs[iid] = rgb_arr
+                        total_bytes += n_b
+                    if cand_rgbs:
+                        cached_rgbs = cand_rgbs
+                # Release decoded images, descriptors and pair data before allocating dense maps.
+                del data, geometries
+
+            undist_views: Optional[Dict[int, UndistortedView]] = None
+            dense_estimates: Optional[Dict[int, DenseViewEstimate]] = None
+            fused_cloud: Optional[FusedPointCloud] = None
+            poisson_mesh: Optional[TriangleMesh] = None
+            delaunay_mesh: Optional[TriangleMesh] = None
+            if cfg.run_dense and len(rec.images) >= 2:
+                missing_rec_cams = sorted(
+                    {im.camera_id for im in rec.images.values() if im.camera_id not in rec.cameras}
+                )
+                if missing_rec_cams:
+                    raise ValueError(f"Reconstruction references missing camera IDs before dense stage: {missing_rec_cams}")
+                if mask_dir:
+                    cfg = replace(
+                        cfg,
+                        mvs=replace(cfg.mvs, mask_path=cfg.mvs.mask_path or str(mask_dir)),
+                        fusion=replace(cfg.fusion, mask_path=cfg.fusion.mask_path or str(mask_dir)),
+                    )
+                undist_views, dense_estimates, fused_cloud, poisson_mesh, delaunay_mesh = _stage_dense_and_mesh(
+                    img_dir,
                     ws_dir,
-                    data,
-                    geometries,
+                    rec,
                     cfg,
+                    n_dev,
                     timings,
-                    mapper_type=mapper_norm,
-                    run_sparse=run_sparse,
-                    global_config=global_config,
-                    hierarchical_config=hierarchical_config,
-                    gravity_dirs=gravity_dirs,
-                    defer_export=defer_sparse_export,
+                    mesher=mesher_norm,
+                    cached_rgbs=cached_rgbs,
+                    pending_sparse_recs=pending_sparse_recs,
                     verbose=verbose,
                 )
+                cached_rgbs = None
 
-            if defer_sparse_export and len(rec.images) >= 2:
-                pending_sparse_recs = all_recs
-            elif defer_sparse_export:
-                for m_idx, model_rec in enumerate(all_recs):
-                    write_reconstruction(
-                        model_rec,
-                        ws_dir / "sparse" / str(m_idx),
-                        binary=cfg.export_binary,
-                        text=cfg.export_text,
-                    )
+            timings["total"] = time.perf_counter() - t_total_start
 
-            # Harvest eligible Stage-1 decoded RGBs (bounded <= 2 GiB) before freeing frontend data
-            # so Stage 5 undistortion skips redundant disk JPEG decoding when resolution suffices.
-            cached_rgbs = None
-            if cfg.run_dense and len(rec.images) >= 2:
-                mvs_decode_max = int(round(cfg.mvs.max_image_size * 1.45)) if cfg.mvs.max_image_size > 0 else 0
-                cand_rgbs: Dict[int, np.ndarray] = {}
-                total_bytes = 0
-                max_cache_bytes = 2 * 1024**3
-                for iid, reg_img in rec.images.items():
-                    meta = data.images.get(iid)
-                    if meta is None or meta.rgb is None:
-                        continue
-                    rgb_arr = meta.rgb
-                    if rgb_arr.ndim != 3 or rgb_arr.shape[2] != 3:
-                        continue
-                    h_c, w_c = int(rgb_arr.shape[0]), int(rgb_arr.shape[1])
-                    cam = rec.cameras.get(reg_img.camera_id)
-                    if mvs_decode_max > 0:
-                        orig_max = max(int(cam.width), int(cam.height)) if cam is not None else max(w_c, h_c)
-                        needed = min(orig_max, mvs_decode_max)
-                        if max(w_c, h_c) + 1 < needed:
-                            continue
-                    elif cam is not None and (w_c != int(cam.width) or h_c != int(cam.height)):
-                        continue
-                    n_b = int(rgb_arr.nbytes)
-                    if total_bytes + n_b > max_cache_bytes:
-                        break
-                    cand_rgbs[iid] = rgb_arr
-                    total_bytes += n_b
-                if cand_rgbs:
-                    cached_rgbs = cand_rgbs
-            # Release decoded images, descriptors and pair data before allocating dense maps.
-            del data, geometries
-
-        undist_views: Optional[Dict[int, UndistortedView]] = None
-        dense_estimates: Optional[Dict[int, DenseViewEstimate]] = None
-        fused_cloud: Optional[FusedPointCloud] = None
-        poisson_mesh: Optional[TriangleMesh] = None
-        delaunay_mesh: Optional[TriangleMesh] = None
-        if cfg.run_dense and len(rec.images) >= 2:
-            missing_rec_cams = sorted(
-                {im.camera_id for im in rec.images.values() if im.camera_id not in rec.cameras}
+            raw_report: Dict[str, object] = {
+                "device": str(jax.devices()[0]),
+                "num_devices": n_dev,
+                "dataloader": f"{cfg.dataloader.backend}+{cfg.dataloader.image_decoder}",
+                "mapper_type": mapper_norm,
+                **frontend_report,
+                "num_models": len(all_recs),
+                "sparse_summary": rec.summary(),
+                "dense_num_points": int(fused_cloud.xyz.shape[0]) if fused_cloud is not None else 0,
+                "poisson_mesh_faces": int(poisson_mesh.faces.shape[0]) if poisson_mesh is not None else 0,
+                "delaunay_mesh_faces": int(delaunay_mesh.faces.shape[0]) if delaunay_mesh is not None else 0,
+                "timings_sec": {k: round(v, 3) for k, v in timings.items()},
+            }
+            report = _sanitize_json_value(raw_report)
+            assert isinstance(report, dict)
+            _atomic_write_text(ws_dir / "report.json", json.dumps(report, indent=2, allow_nan=False))
+            if verbose:
+                print(f"[Pallax] Complete in {timings['total']:.2f}s | Report saved to {ws_dir / 'report.json'}")
+            return PipelineResult(
+                reconstruction=rec,
+                all_reconstructions=all_recs,
+                undistorted_views=undist_views,
+                dense_estimates=dense_estimates,
+                fused_cloud=fused_cloud,
+                poisson_mesh=poisson_mesh,
+                delaunay_mesh=delaunay_mesh,
+                timings_sec=timings,
+                report=report,
             )
-            if missing_rec_cams:
-                raise ValueError(f"Reconstruction references missing camera IDs before dense stage: {missing_rec_cams}")
-            if mask_dir:
-                cfg = replace(
-                    cfg,
-                    mvs=replace(cfg.mvs, mask_path=cfg.mvs.mask_path or str(mask_dir)),
-                    fusion=replace(cfg.fusion, mask_path=cfg.fusion.mask_path or str(mask_dir)),
-                )
-            undist_views, dense_estimates, fused_cloud, poisson_mesh, delaunay_mesh = _stage_dense_and_mesh(
-                img_dir,
-                ws_dir,
-                rec,
-                cfg,
-                n_dev,
-                timings,
-                mesher=mesher_norm,
-                cached_rgbs=cached_rgbs,
-                pending_sparse_recs=pending_sparse_recs,
-                verbose=verbose,
-            )
-            cached_rgbs = None
-
-        timings["total"] = time.perf_counter() - t_total_start
-
-        raw_report: Dict[str, object] = {
-            "device": str(jax.devices()[0]),
-            "num_devices": n_dev,
-            "dataloader": f"{cfg.dataloader.backend}+{cfg.dataloader.image_decoder}",
-            "mapper_type": mapper_norm,
-            **frontend_report,
-            "num_models": len(all_recs),
-            "sparse_summary": rec.summary(),
-            "dense_num_points": int(fused_cloud.xyz.shape[0]) if fused_cloud is not None else 0,
-            "poisson_mesh_faces": int(poisson_mesh.faces.shape[0]) if poisson_mesh is not None else 0,
-            "delaunay_mesh_faces": int(delaunay_mesh.faces.shape[0]) if delaunay_mesh is not None else 0,
-            "timings_sec": {k: round(v, 3) for k, v in timings.items()},
-        }
-        report = _sanitize_json_value(raw_report)
-        assert isinstance(report, dict)
-        _atomic_write_text(ws_dir / "report.json", json.dumps(report, indent=2, allow_nan=False))
-        if verbose:
-            print(f"[Pallax] Complete in {timings['total']:.2f}s | Report saved to {ws_dir / 'report.json'}")
-        return PipelineResult(
-            reconstruction=rec,
-            all_reconstructions=all_recs,
-            undistorted_views=undist_views,
-            dense_estimates=dense_estimates,
-            fused_cloud=fused_cloud,
-            poisson_mesh=poisson_mesh,
-            delaunay_mesh=delaunay_mesh,
-            timings_sec=timings,
-            report=report,
-        )
+        finally:
+            end_exec_cache_session(exec_session)
 
 
 __all__ = ["PipelineResult", "run_colmap_pipeline"]

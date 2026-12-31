@@ -749,27 +749,23 @@ def _solve_global_positioning_joint_impl(
             L_3 = jnp.where(node_outer_mask[None, :, :], L_3, 0.0) + node_inact_diag[None, :, :]
             L_3 = 0.5 * (L_3 + jnp.swapaxes(L_3, -1, -2))
             rhs_3 = jnp.where(node_mask[None, :], rhs_base.T + (pw2 * prior_pos_safe).T, 0.0)
-            L_chol_3 = jnp.linalg.cholesky(L_3)
-            chol_ok = jnp.all(jnp.isfinite(L_chol_3))
-            # Gate degree-scaled regularization Cholesky behind lax.cond (skips 2nd Cholesky 99.9% of iters!)
+            from pallax.kernels.mosaic.linalg import solve_spd_dense_batched_gpu
+
+            c_sol_3, chol_ok = solve_spd_dense_batched_gpu(L_3, rhs_3)
             eye_nb = jnp.eye(N_b, dtype=jnp.float64)[None, :, :]
             diag_scale = jnp.maximum(jnp.max(jnp.abs(d_cam.astype(jnp.float64))), 1.0)
 
-            def _retry_reg_chol(_):
+            def _retry_reg_solve(_):
                 L_3_reg = L_3 + (1e-5 * diag_scale) * eye_nb
-                L_chol_reg = jnp.linalg.cholesky(L_3_reg)
-                reg_ok = jnp.all(jnp.isfinite(L_chol_reg))
-                return jnp.where(reg_ok, L_chol_reg, jnp.broadcast_to(eye_nb, L_3.shape)), reg_ok
+                return solve_spd_dense_batched_gpu(L_3_reg, rhs_3)
 
-            L_chol_safe, solve_ok = jax.lax.cond(
+            c_sol_safe, solve_ok = jax.lax.cond(
                 chol_ok,
-                lambda _: (L_chol_3, jnp.bool_(True)),
-                _retry_reg_chol,
+                lambda _: (c_sol_3, jnp.bool_(True)),
+                _retry_reg_solve,
                 None,
             )
-            C_solved = jax.vmap(lambda Lc, r: jax.scipy.linalg.cho_solve((Lc, True), r))(
-                L_chol_safe, rhs_3
-            ).T
+            C_solved = c_sol_safe.T
             c_fallback = C_guess if C_guess is not None else jnp.zeros((N_b, 3), dtype=jnp.float64)
             C_new = jnp.where(solve_ok & jnp.all(jnp.isfinite(C_solved)), C_solved, c_fallback)
             X_new = (
@@ -1068,11 +1064,11 @@ def _solve_global_positioning_joint_impl(
         S_mat = U_mat + jnp.diag(U_damp) - W_Vinv_WT
         S_mat = jnp.where(active_c_outer_mask, S_mat, inact_c_diag)
         S_mat = 0.5 * (S_mat + S_mat.T)
-        L_chol = jnp.linalg.cholesky(S_mat)
-        dC_raw = jnp.where(
-            active_c_mask, jax.scipy.linalg.cho_solve((L_chol, True), rhs_c), 0.0
-        )
-        dC_finite = jnp.all(jnp.isfinite(L_chol)) & jnp.all(jnp.isfinite(dC_raw))
+        from pallax.kernels.mosaic.linalg import solve_spd_dense_gpu
+
+        dC_sol, solve_ok_lm = solve_spd_dense_gpu(S_mat, rhs_c)
+        dC_raw = jnp.where(active_c_mask, dC_sol, 0.0)
+        dC_finite = solve_ok_lm & jnp.all(jnp.isfinite(dC_raw))
         dC_vec = jnp.where(dC_finite, dC_raw, jnp.zeros_like(dC_raw))
         dC_3 = dC_vec.reshape(N_b, 3)
         WT_dC = jnp.zeros((P_b, 3), dtype=jnp.float64).at[obs_pt].add(

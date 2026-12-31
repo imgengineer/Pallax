@@ -344,7 +344,9 @@ def fused_dot_product_attention(
     if compute_dtype is not None:
         dt = jnp.dtype(compute_dtype)
     elif use_fp16:
-        dt = jnp.float16
+        from pallax.nn.ops import resolve_tc_dtype
+
+        dt = resolve_tc_dtype(True)
     else:
         dt = jnp.float32
 

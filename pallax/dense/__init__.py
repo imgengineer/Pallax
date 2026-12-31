@@ -22,6 +22,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "poisson_surface_reconstruction": ("pallax.dense.meshing", "poisson_surface_reconstruction"),
     "run_patchmatch_mvs": ("pallax.dense.mvs", "run_patchmatch_mvs"),
     "select_source_views_and_depth_ranges": ("pallax.dense.mvs", "select_source_views_and_depth_ranges"),
+    "tsdf_surface_reconstruction": ("pallax.dense.meshing", "tsdf_surface_reconstruction"),
     "write_dense_maps": ("pallax.dense.mvs", "write_dense_maps"),
     "write_mesh_ply": ("pallax.dense.meshing", "write_mesh_ply"),
 }

@@ -12,17 +12,21 @@ Design note:
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
+import queue
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, IO, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, IO, List, Mapping, Optional, Sequence, Tuple, Union
 
 from pallax.config import PipelineConfig
 
@@ -812,9 +816,541 @@ class PallaxServer:
         return 0
 
 
+@dataclass
+class _WorkerSlot:
+    """Internal slot tracking one isolated child ``PallaxServer`` process pinned to a GPU."""
+
+    slot_id: int
+    gpu: str
+    socket_path: Path
+    proc: subprocess.Popen
+    busy: bool = False
+    jobs_dispatched: int = 0
+    jobs_failed: int = 0
+
+
+class PallaxServerPool:
+    """Multi-GPU resident worker pool fronting ``N`` isolated :class:`PallaxServer` processes.
+
+    Each worker runs in its own OS process with ``CUDA_VISIBLE_DEVICES=<gpu_id>`` and a
+    dedicated private Unix socket, while ``PallaxServerPool`` exposes a single standard
+    ``pallax serve`` Unix socket that accepts concurrent clients and dispatches requests
+    across idle GPU workers. ``op="batch"`` requests are automatically sharded across all
+    workers in parallel while preserving original job order.
+    """
+
+    def __init__(
+        self,
+        gpus: Sequence[Union[str, int]],
+        *,
+        socket_path: Union[str, Path],
+        config: Optional[PipelineConfig] = None,
+        config_path: Optional[Union[str, Path]] = None,
+        preset: Optional[str] = None,
+        overrides: Sequence[str] = (),
+        dense: Optional[bool] = None,
+        mapper_type: str = "incremental",
+        mesher: str = "poisson",
+        backend: Optional[str] = None,
+        aot_cache_dir: Optional[Union[str, Path]] = None,
+        warmup_images: Optional[Union[str, Path]] = None,
+        warmup_synthetic: bool = False,
+        max_requests: Optional[int] = None,
+        startup_timeout_sec: float = 180.0,
+        quiet: bool = False,
+        worker_cmd_override: Optional[Callable[[str, Path], Sequence[str]]] = None,
+    ) -> None:
+        gpu_list = [str(g).strip() for g in gpus if str(g).strip() != ""]
+        if not gpu_list:
+            raise ValueError("PallaxServerPool requires at least one GPU identifier")
+        self.gpus: Tuple[str, ...] = tuple(gpu_list)
+        self.socket_path = Path(socket_path)
+        self.config = config
+        self.config_path = Path(config_path) if config_path is not None else None
+        self.preset = preset
+        self.overrides = tuple(str(o) for o in overrides)
+        self.dense = dense
+        self.mapper_type = str(mapper_type)
+        self.mesher = str(mesher)
+        self.backend = backend
+        self.aot_cache_dir = Path(aot_cache_dir) if aot_cache_dir is not None else None
+        self.warmup_images = Path(warmup_images) if warmup_images is not None else None
+        self.warmup_synthetic = bool(warmup_synthetic)
+        self.max_requests = int(max_requests) if max_requests is not None else None
+        self.startup_timeout_sec = float(startup_timeout_sec)
+        self.quiet = bool(quiet)
+        self._worker_cmd_override = worker_cmd_override
+
+        self.ready_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._pool_dir: Optional[Path] = None
+        self._slots: List[_WorkerSlot] = []
+        self._idle_slots: "queue.Queue[_WorkerSlot]" = queue.Queue()
+        self._started = False
+        self._jobs_completed = 0
+        self._jobs_failed = 0
+        self._handled_requests = 0
+
+    def stop(self) -> None:
+        """Request clean pool server shutdown."""
+        self._stop_event.set()
+
+    def _build_worker_cmd(self, gpu: str, worker_sock: Path, cfg_json: Optional[Path]) -> List[str]:
+        if self._worker_cmd_override is not None:
+            return [str(tok) for tok in self._worker_cmd_override(gpu, worker_sock)]
+        cmd: List[str] = [
+            sys.executable,
+            "-m",
+            "pallax.cli",
+            "serve",
+            "--socket",
+            str(worker_sock),
+            "--mapper",
+            self.mapper_type,
+            "--mesher",
+            self.mesher,
+        ]
+        if cfg_json is not None:
+            cmd.extend(["--config", str(cfg_json)])
+        elif self.config_path is not None:
+            cmd.extend(["--config", str(self.config_path)])
+        if self.preset:
+            cmd.extend(["--preset", str(self.preset)])
+        for ov in self.overrides:
+            cmd.extend(["--override", ov])
+        if self.dense is True:
+            cmd.append("--dense")
+        elif self.dense is False:
+            cmd.append("--no-dense")
+        if self.aot_cache_dir is not None:
+            cmd.extend(["--aot-cache", str(self.aot_cache_dir)])
+        if self.warmup_images is not None:
+            cmd.extend(["--warmup-images", str(self.warmup_images)])
+        elif self.warmup_synthetic:
+            cmd.append("--warmup-synthetic")
+        if self.quiet:
+            cmd.append("--quiet")
+        return cmd
+
+    def _build_worker_env(self, gpu: str) -> Dict[str, str]:
+        env = os.environ.copy()
+        g_low = gpu.lower()
+        if not g_low.startswith("cpu") and g_low != "none":
+            env["CUDA_VISIBLE_DEVICES"] = gpu
+        if self.backend:
+            env["PALLAX_KERNEL_BACKEND"] = str(self.backend)
+        return env
+
+    def start(self) -> None:
+        """Spawn all child GPU workers in parallel and wait until every worker responds to ping."""
+        if self._started:
+            return
+        pool_dir = Path(tempfile.mkdtemp(prefix="plxpool_"))
+        self._pool_dir = pool_dir
+        cfg_json: Optional[Path] = None
+        if self.config is not None and self.config_path is None:
+            cfg_json = pool_dir / "pool_config.json"
+            self.config.to_json(str(cfg_json))
+
+        slots: List[_WorkerSlot] = []
+        try:
+            for idx, gpu in enumerate(self.gpus):
+                w_sock = pool_dir / f"w{idx}.sock"
+                cmd = self._build_worker_cmd(gpu, w_sock, cfg_json)
+                env = self._build_worker_env(gpu)
+                proc = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.DEVNULL if self.quiet else None,
+                    stderr=subprocess.PIPE if self.quiet else None,
+                )
+                slots.append(_WorkerSlot(slot_id=idx, gpu=gpu, socket_path=w_sock, proc=proc))
+
+            self._slots = slots
+            deadline = time.monotonic() + self.startup_timeout_sec
+            ready_ids: set[int] = set()
+            while len(ready_ids) < len(slots):
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"Timed out after {self.startup_timeout_sec:.1f}s waiting for "
+                        f"PallaxServerPool workers ({len(ready_ids)}/{len(slots)} ready)"
+                    )
+                for sl in slots:
+                    if sl.slot_id in ready_ids:
+                        continue
+                    rc = sl.proc.poll()
+                    if rc is not None:
+                        err_msg = ""
+                        if sl.proc.stderr is not None:
+                            try:
+                                err_msg = sl.proc.stderr.read().decode("utf-8", errors="replace").strip()
+                            except Exception:
+                                pass
+                        raise RuntimeError(
+                            f"Pool worker slot={sl.slot_id} (gpu={sl.gpu}) exited early with code {rc}"
+                            + (f": {err_msg}" if err_msg else "")
+                        )
+                    if sl.socket_path.exists():
+                        try:
+                            resp = send_worker_request(sl.socket_path, {"op": "ping"}, timeout=2.0)
+                            if resp.get("ok"):
+                                ready_ids.add(sl.slot_id)
+                        except OSError:
+                            pass
+                if len(ready_ids) < len(slots):
+                    time.sleep(0.05)
+
+            for sl in slots:
+                self._idle_slots.put(sl)
+            self._started = True
+        except Exception:
+            self.shutdown()
+            raise
+
+    def shutdown(self) -> None:
+        """Gracefully shut down all child workers, terminate stragglers, and clean up temp sockets."""
+        slots = list(self._slots)
+        self._slots = []
+        self._started = False
+        for sl in slots:
+            if sl.proc.poll() is None and sl.socket_path.exists():
+                try:
+                    send_worker_request(sl.socket_path, {"op": "shutdown"}, timeout=2.0)
+                except Exception:
+                    pass
+        deadline = time.monotonic() + 5.0
+        for sl in slots:
+            rem = max(0.05, deadline - time.monotonic())
+            if sl.proc.poll() is None:
+                try:
+                    sl.proc.wait(timeout=rem)
+                except subprocess.TimeoutExpired:
+                    sl.proc.terminate()
+        for sl in slots:
+            if sl.proc.poll() is None:
+                try:
+                    sl.proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    sl.proc.kill()
+                    try:
+                        sl.proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+            if sl.proc.stderr is not None:
+                try:
+                    sl.proc.stderr.close()
+                except Exception:
+                    pass
+        if self._pool_dir is not None:
+            shutil.rmtree(self._pool_dir, ignore_errors=True)
+            self._pool_dir = None
+
+    def _dispatch_to_slot(self, req: Mapping[str, Any]) -> Dict[str, Any]:
+        """Lease the next idle GPU worker slot, forward ``req``, and return the tagged reply."""
+        slot = self._idle_slots.get()
+        with self._state_lock:
+            slot.busy = True
+            slot.jobs_dispatched += 1
+        try:
+            resp = send_worker_request(slot.socket_path, req)
+            if isinstance(resp, dict):
+                resp = dict(resp)
+                resp["worker_gpu"] = slot.gpu
+                resp["worker_slot"] = slot.slot_id
+            with self._state_lock:
+                if resp.get("ok"):
+                    self._jobs_completed += 1
+                else:
+                    slot.jobs_failed += 1
+                    self._jobs_failed += 1
+            return resp
+        except Exception as exc:
+            with self._state_lock:
+                slot.jobs_failed += 1
+                self._jobs_failed += 1
+            return {
+                "ok": False,
+                "op": str(req.get("op") or "reconstruct"),
+                "worker_gpu": slot.gpu,
+                "worker_slot": slot.slot_id,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        finally:
+            with self._state_lock:
+                slot.busy = False
+            self._idle_slots.put(slot)
+
+    def _pool_ping_payload(self) -> Dict[str, Any]:
+        workers_info: List[Dict[str, Any]] = []
+        busy_cnt = 0
+        for sl in list(self._slots):
+            with self._state_lock:
+                is_busy = sl.busy
+                dispatched = sl.jobs_dispatched
+                failed = sl.jobs_failed
+            if is_busy:
+                busy_cnt += 1
+            alive = sl.proc.poll() is None
+            entry: Dict[str, Any] = {
+                "slot": sl.slot_id,
+                "gpu": sl.gpu,
+                "pid": sl.proc.pid,
+                "alive": alive,
+                "busy": is_busy,
+                "jobs_dispatched": dispatched,
+                "jobs_failed": failed,
+            }
+            if alive and not is_busy and sl.socket_path.exists():
+                try:
+                    w_ping = send_worker_request(sl.socket_path, {"op": "ping"}, timeout=1.0)
+                    if isinstance(w_ping.get("stats"), dict):
+                        entry["stats"] = w_ping["stats"]
+                except Exception:
+                    pass
+            workers_info.append(entry)
+        with self._state_lock:
+            done = self._jobs_completed
+            fail = self._jobs_failed
+        return {
+            "ok": True,
+            "op": "ping",
+            "pool": True,
+            "pid": os.getpid(),
+            "num_workers": len(self._slots),
+            "gpus": list(self.gpus),
+            "busy_workers": busy_cnt,
+            "jobs_completed": done,
+            "jobs_failed": fail,
+            "workers": workers_info,
+        }
+
+    def _handle_batch_parallel(self, req: Mapping[str, Any]) -> Dict[str, Any]:
+        jobs = req.get("jobs")
+        if not isinstance(jobs, list) or not jobs:
+            return {
+                "ok": False,
+                "op": "batch",
+                "pool": True,
+                "error": "ValueError: Operation 'batch' requires a non-empty 'jobs' list",
+            }
+        continue_on_error = bool(req.get("continue_on_error", False))
+        t0 = time.perf_counter()
+
+        def _run_one(idx: int, item: Any) -> Dict[str, Any]:
+            if isinstance(item, Mapping):
+                img_dir = item.get("images") or item.get("image_dir")
+                ws_dir = item.get("workspace") or item.get("workspace_dir")
+                if not img_dir or not ws_dir:
+                    return {
+                        "name": str(item.get("name") or f"scene_{idx}"),
+                        "image_dir": str(img_dir or ""),
+                        "workspace_dir": str(ws_dir or ""),
+                        "ok": False,
+                        "elapsed_sec": 0.0,
+                        "error": f"ValueError: Batch job #{idx} requires 'images' and 'workspace' fields",
+                    }
+                name = str(item.get("name") or Path(str(ws_dir)).name or f"scene_{idx}")
+                sub_req: Dict[str, Any] = {
+                    "op": "reconstruct",
+                    "images": str(img_dir),
+                    "workspace": str(ws_dir),
+                    "config": item.get("config", req.get("config")),
+                    "preset": item.get("preset", req.get("preset")),
+                    "overrides": item.get("overrides", req.get("overrides") or []),
+                    "dense": item.get("dense", req.get("dense")),
+                    "mapper": item.get("mapper") or item.get("mapper_type") or req.get("mapper") or req.get("mapper_type"),
+                    "mesher": item.get("mesher") or req.get("mesher"),
+                    "masks": item.get("masks") or item.get("mask_dir"),
+                    "single_camera_per_folder": bool(item.get("single_camera_per_folder", False)),
+                    "run_extraction": bool(item.get("run_extraction", True)),
+                    "run_matching": bool(item.get("run_matching", True)),
+                    "run_sparse": bool(item.get("run_sparse", True)),
+                    "aot_cache": item.get("aot_cache") or item.get("aot_cache_dir"),
+                    "verbose": bool(item.get("verbose", req.get("verbose", False))),
+                }
+            else:
+                img_dir, ws_dir = item
+                name = Path(str(ws_dir)).name or f"scene_{idx}"
+                sub_req = {
+                    "op": "reconstruct",
+                    "images": str(img_dir),
+                    "workspace": str(ws_dir),
+                    "config": req.get("config"),
+                    "preset": req.get("preset"),
+                    "overrides": req.get("overrides") or [],
+                    "dense": req.get("dense"),
+                    "mapper": req.get("mapper") or req.get("mapper_type"),
+                    "mesher": req.get("mesher"),
+                    "verbose": bool(req.get("verbose", False)),
+                }
+            jt0 = time.perf_counter()
+            r = self._dispatch_to_slot(sub_req)
+            j_el = float(r.get("elapsed_sec", time.perf_counter() - jt0))
+            return {
+                "name": name,
+                "image_dir": str(img_dir),
+                "workspace_dir": str(ws_dir),
+                "ok": bool(r.get("ok")),
+                "elapsed_sec": round(j_el, 4),
+                "num_images": int(r.get("num_images", 0)),
+                "num_points3d": int(r.get("num_points3d", 0)),
+                "mean_reprojection_error_px": r.get("mean_reprojection_error_px"),
+                "num_dense_points": int(r.get("num_dense_points", 0)),
+                "timings_sec": dict(r.get("timings_sec") or {}),
+                "error": r.get("error"),
+                "worker_gpu": r.get("worker_gpu"),
+                "worker_slot": r.get("worker_slot"),
+            }
+
+        n_workers = max(1, min(len(self._slots), len(jobs)))
+        results: List[Dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="pallax_batch_pool") as ex:
+            futs: List[Future] = [ex.submit(_run_one, i, item) for i, item in enumerate(jobs)]
+            for fut in futs:
+                res_dict = fut.result()
+                results.append(res_dict)
+                if not res_dict["ok"] and not continue_on_error:
+                    for rem in futs:
+                        rem.cancel()
+                    break
+
+        elapsed = time.perf_counter() - t0
+        all_ok = len(results) == len(jobs) and all(bool(r["ok"]) for r in results)
+        out: Dict[str, Any] = {
+            "ok": all_ok,
+            "op": "batch",
+            "pool": True,
+            "elapsed_sec": round(elapsed, 4),
+            "results": results,
+        }
+        if not all_ok and not continue_on_error:
+            first_err = next((r.get("error") for r in results if not r["ok"]), "Batch job failed")
+            out["error"] = first_err
+        return out
+
+    def handle_request(self, req: Mapping[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        """Dispatch a single JSON request across the multi-GPU worker pool."""
+        op = str(req.get("op") or "reconstruct").strip().lower()
+        if op == "ping":
+            return self._pool_ping_payload(), False
+        if op == "shutdown":
+            payload = self._pool_ping_payload()
+            payload["op"] = "shutdown"
+            return payload, True
+        if op == "batch":
+            return self._handle_batch_parallel(req), False
+        if op in ("reconstruct", "extract", "match", "sfm", "dense"):
+            return self._dispatch_to_slot(req), False
+        return (
+            {
+                "ok": False,
+                "op": op,
+                "pool": True,
+                "error": f"Unknown worker operation '{op}'",
+            },
+            False,
+        )
+
+    def serve_forever(self) -> int:
+        """Start all child workers and serve concurrent clients on ``self.socket_path``."""
+        sock_path = self.socket_path
+        sock_path.parent.mkdir(parents=True, exist_ok=True)
+        if sock_path.exists():
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(0.5)
+                    probe.connect(str(sock_path))
+                raise RuntimeError(f"Another Pallax worker is already listening on {sock_path}")
+            except OSError:
+                sock_path.unlink(missing_ok=True)
+
+        self.start()
+
+        prev_handlers: Dict[int, Any] = {}
+        if threading.current_thread() is threading.main_thread():
+            def _handle_sig(_signum, _frame):
+                self._stop_event.set()
+
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _handle_sig)
+                except (ValueError, OSError):
+                    pass
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        req_pool = ThreadPoolExecutor(
+            max_workers=max(4, len(self._slots) * 2),
+            thread_name_prefix="pallax_pool_conn",
+        )
+        try:
+            srv.bind(str(sock_path))
+            try:
+                os.chmod(sock_path, 0o600)
+            except OSError:
+                pass
+            srv.listen(32)
+            srv.settimeout(0.25)
+            self.ready_event.set()
+            if not self.quiet:
+                print(
+                    f"[pallax serve] Multi-GPU pool listening on {sock_path} "
+                    f"(pid={os.getpid()}, gpus={','.join(self.gpus)})",
+                    flush=True,
+                )
+
+            def _serve_conn(conn: socket.socket) -> None:
+                with conn:
+                    try:
+                        req = _recv_json_line(conn)
+                        resp, should_stop = self.handle_request(req)
+                    except Exception as exc:
+                        resp = {"ok": False, "pool": True, "error": f"{type(exc).__name__}: {exc}"}
+                        should_stop = False
+                    wire = (json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8")
+                    try:
+                        conn.sendall(wire)
+                    except OSError:
+                        pass
+                with self._state_lock:
+                    self._handled_requests += 1
+                    hit_max = self.max_requests is not None and self._handled_requests >= self.max_requests
+                if should_stop or hit_max:
+                    self._stop_event.set()
+
+            while not self._stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    if self._stop_event.is_set():
+                        break
+                    raise
+                req_pool.submit(_serve_conn, conn)
+        finally:
+            req_pool.shutdown(wait=True)
+            try:
+                srv.close()
+            finally:
+                try:
+                    sock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self.shutdown()
+                for sig, prev in prev_handlers.items():
+                    try:
+                        signal.signal(sig, prev)
+                    except (ValueError, OSError):
+                        pass
+        return 0
+
+
 __all__ = [
     "BatchJobResult",
     "PallaxServer",
+    "PallaxServerPool",
     "PallaxWorker",
     "discover_batch_scenes",
     "load_batch_manifest",

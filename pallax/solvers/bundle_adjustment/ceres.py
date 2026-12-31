@@ -45,6 +45,7 @@ from .common import (
         "is_brown_conrady",
         "mixed_precision_schur",
         "use_sparse_schur",
+        "num_coarse_clusters",
     ),
     donate_argnames=("Rs_init", "ts_init", "pts_init", "cam_u_init"),
 )
@@ -86,6 +87,9 @@ def _run_ba_lm_gpu(
     n_pairs_real: jnp.ndarray | int = 0,
     use_sparse_schur: bool = False,
     n_pts_real: jnp.ndarray | int = 0,
+    img_cluster: jnp.ndarray | None = None,
+    cluster_centroids: jnp.ndarray | None = None,
+    num_coarse_clusters: int = 0,
 ):
     """Fused full-LM Sparse Block Schur-Complement BA on GPU (zero Python-GPU syncs).
 
@@ -618,9 +622,9 @@ def _run_ba_lm_gpu(
                 )
                 S_mat = jnp.where(active_outer > 0.5, S_mat, inactive_diag)
                 S_mat = 0.5 * (S_mat + S_mat.T)
-                L = jnp.linalg.cholesky(S_mat)
-                dx_c_sol = jax.scipy.linalg.cho_solve((L, True), rhs_c)
-                extra_ok = jnp.all(jnp.isfinite(L)) & jnp.all(jnp.isfinite(dx_c_sol))
+                from pallax.kernels.mosaic.linalg import solve_spd_dense_gpu
+
+                dx_c_sol, extra_ok = solve_spd_dense_gpu(S_mat, rhs_c)
                 dx_c_raw = jnp.where(extra_ok & (active_c > 0.5), dx_c_sol, jnp.zeros_like(dx_c_sol))
                 u_dx = jnp.einsum(
                     "mri,mi->mr", J_pose.astype(dtype), dx_c_raw[:D_pose].reshape(N_pose, 6)[obs_pose_idx]
@@ -751,11 +755,50 @@ def _run_ba_lm_gpu(
                 S_intr_diag = jnp.where(jnp.isfinite(S_intr_diag), S_intr_diag, jnp.asarray(1.0, dtype=sdtype))
                 U_intr_inv_diag = 1.0 / S_intr_diag
 
+                use_two_level = (
+                    num_coarse_clusters > 0
+                    and img_cluster is not None
+                    and cluster_centroids is not None
+                    and not compact_poses
+                )
+                if use_two_level:
+                    from .sparse_schur import (
+                        apply_two_level_coarse_correction,
+                        assemble_and_invert_two_level_coarse_schur,
+                        build_se3_cluster_prolongation,
+                    )
+
+                    P_act_tl = build_se3_cluster_prolongation(
+                        Rs_c.astype(sdtype), active_c_s[:D_pose], img_cluster, cluster_centroids
+                    )
+                    S_coarse_inv_tl = assemble_and_invert_two_level_coarse_schur(
+                        J_pose,
+                        J_pt,
+                        w_s,
+                        obs_img,
+                        obs_pt,
+                        V_inv,
+                        H_prior,
+                        U_damp[:D_pose].reshape(N_pose, 6),
+                        P_act_tl,
+                        img_cluster,
+                        num_clusters=num_coarse_clusters,
+                        n_pts=N_pts,
+                    )
+
                 def precond(v):
                     v_act = jnp.where(active_c_s > 0.5, v, jnp.asarray(0.0, dtype=sdtype))
                     vp = jnp.einsum(
                         "nij,nj->ni", S_pose_inv_s, v_act[:D_pose].reshape(N_pose, 6)
                     ).reshape(D_pose)
+                    if use_two_level:
+                        vp = vp + apply_two_level_coarse_correction(
+                            v_act[:D_pose],
+                            P_act_tl,
+                            img_cluster,
+                            S_coarse_inv_tl,
+                            num_clusters=num_coarse_clusters,
+                        )
                     vi = v_act[D_pose:] * U_intr_inv_diag
                     out = jnp.concatenate([vp, vi], axis=0)
                     return jnp.where(active_c_s > 0.5, out, jnp.asarray(0.0, dtype=sdtype))
@@ -838,7 +881,7 @@ def _run_ba_lm_gpu(
 
 
 @pallax_jit(
-    static_argnames=("has_intr", "is_brown_conrady"),
+    static_argnames=("has_intr", "is_brown_conrady", "num_coarse_clusters"),
     donate_argnames=("Rs_init", "ts_init", "pts_init", "cam_u_init"),
 )
 @_with_highest_matmul_precision
@@ -872,6 +915,9 @@ def _run_ba_lm_matrix_free_gpu(
     n_cam: jnp.ndarray | int,
     pcg_max_iters: jnp.ndarray | int,
     is_brown_conrady: bool = False,
+    img_cluster: jnp.ndarray | None = None,
+    cluster_centroids: jnp.ndarray | None = None,
+    num_coarse_clusters: int = 0,
 ):
     """Matrix-Free ``jax.jvp`` / ``jax.vjp`` Implicit-Jacobian Schur-PCG Bundle Adjustment.
 
@@ -1179,11 +1225,50 @@ def _run_ba_lm_matrix_free_gpu(
                 jnp.asarray(1.0, dtype=sdtype),
             )
 
+            use_two_level = (
+                num_coarse_clusters > 0
+                and img_cluster is not None
+                and cluster_centroids is not None
+            )
+            if use_two_level:
+                from .sparse_schur import (
+                    apply_two_level_coarse_correction,
+                    assemble_and_invert_two_level_coarse_schur_from_jxc,
+                    build_se3_cluster_prolongation,
+                )
+
+                P_act_tl = build_se3_cluster_prolongation(
+                    Rs_c.astype(sdtype), active_c_s[:D_pose], img_cluster, cluster_centroids
+                )
+                S_coarse_inv_tl = assemble_and_invert_two_level_coarse_schur_from_jxc(
+                    Rs_c.astype(sdtype),
+                    J_xc_s,
+                    p_rot_s,
+                    w_s,
+                    obs_img,
+                    obs_pt,
+                    V_inv_s,
+                    H_prior_s,
+                    U_damp_s[:D_pose].reshape(N_img, 6),
+                    P_act_tl,
+                    img_cluster,
+                    num_clusters=num_coarse_clusters,
+                    n_pts=N_pts,
+                )
+
             def precond(v):
                 v_act = jnp.where(active_c_s > 0.5, v, jnp.asarray(0.0, dtype=sdtype))
                 vp = jnp.einsum(
                     "nij,nj->ni", S_pose_inv_s, v_act[:D_pose].reshape(N_img, 6)
                 ).reshape(D_pose)
+                if use_two_level:
+                    vp = vp + apply_two_level_coarse_correction(
+                        v_act[:D_pose],
+                        P_act_tl,
+                        img_cluster,
+                        S_coarse_inv_tl,
+                        num_clusters=num_coarse_clusters,
+                    )
                 vi = v_act[D_pose:] * U_intr_inv_diag
                 out = jnp.concatenate([vp, vi], axis=0)
                 return jnp.where(active_c_s > 0.5, out, jnp.asarray(0.0, dtype=sdtype))

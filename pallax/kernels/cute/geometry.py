@@ -33,6 +33,8 @@ if _HAS_CUTE_IMPORT:
     from .runtime import (
         ptx_fma_f32,
         ptx_ld_global_nc_v2_f32,
+        ptx_ld_global_nc_v4_u32,
+        ptx_mma_m16n8k16_f16_f32,
         ptx_rcp_nr1,
         slice_batch_view,
     )
@@ -680,6 +682,221 @@ if _HAS_CUTE_IMPORT:
             stream=stream,
         )
 
+    _TC_BM = 64
+    _TC_BN = 64
+    _TC_SMEM_STRIDE = 68  # 64 u32 + 4 pad -> (groupID*68 + tid_in_group) % 32 == lane (0% bank conflicts!)
+
+    @cute.jit
+    def _group4_top2_reduce(
+        v1: cutlass.Float32,
+        i1: cutlass.Int32,
+        v2: cutlass.Float32,
+        top1_only: cutlass.Constexpr[bool],
+    ):
+        """2-step butterfly reduction across the 4 lanes sharing an MMA row (``tid_in_group = 0..3``)."""
+        for step in cutlass.range_constexpr(2):
+            offset = 2 >> step
+            ov1 = cute.arch.shuffle_sync_bfly(v1, offset=offset)
+            oi1 = cute.arch.shuffle_sync_bfly(i1, offset=offset)
+            take_other = (ov1 > v1) or ((ov1 == v1) and (oi1 < i1))
+            nv1 = cutlass.select_(take_other, ov1, v1)
+            ni1 = cutlass.select_(take_other, oi1, i1)
+            if cutlass.const_expr(not top1_only):
+                ov2 = cute.arch.shuffle_sync_bfly(v2, offset=offset)
+                v2 = cutlass.select_(
+                    take_other, cute.arch.fmax(ov2, v1), cute.arch.fmax(v2, ov1)
+                )
+            v1 = nv1
+            i1 = ni1
+        return v1, i1, v2
+
+    @cute.kernel
+    def _cute_fused_top2_tc128_kernel(
+        g_d1_u32: cute.Tensor,
+        g_d2_u32: cute.Tensor,
+        g_v2b: cute.Tensor,
+        g_oi1: cute.Tensor,
+        g_ov1: cute.Tensor,
+        g_ov2: cute.Tensor,
+        splits: cutlass.Constexpr[int],
+        top1_only: cutlass.Constexpr[bool],
+    ):
+        """Zero-HBM FP32-accum Tensor Core ``m16n8k16`` fused online Top-2 matcher for ``D == 128``.
+
+        Pins the ``(64, 128)`` FP16 query tile in registers (32 ``u32``/thread), streams
+        ``(64, 128)`` key tiles via 128-bit coalesced ``ld.global.nc.v4.u32`` into
+        bank-conflict-free ``(64, 68)`` SMEM, accumulates ``desc1 @ desc2.T`` in FP32 via
+        ``mma.sync.aligned.m16n8k16``, and tracks online Top-2 purely in registers.
+        """
+        tidx, _, _ = cute.arch.thread_idx()
+        mb, sp, _ = cute.arch.block_idx()
+
+        B1 = g_d1_u32.shape[0]
+        B2 = g_d2_u32.shape[0]
+        lane = tidx & 31
+        warp = tidx >> 5
+        group_id = lane >> 2
+        tid_in_grp = lane & 3
+
+        r_lo = mb * _TC_BM + warp * 16 + group_id
+        r_hi = r_lo + 8
+        r_lo_c = cutlass.select_(r_lo < B1, r_lo, B1 - 1)
+        r_hi_c = cutlass.select_(r_hi < B1, r_hi, B1 - 1)
+
+        # Pin all 8 k-tiles (D = 128 FP16 = 64 u32) of A in registers ONCE!
+        a0_r = []
+        a1_r = []
+        a2_r = []
+        a3_r = []
+        for kt in cutlass.range_constexpr(8):
+            k_col0 = kt * 8 + tid_in_grp
+            k_col1 = k_col0 + 4
+            a0_r.append(g_d1_u32[r_lo_c, k_col0])
+            a1_r.append(g_d1_u32[r_hi_c, k_col0])
+            a2_r.append(g_d1_u32[r_lo_c, k_col1])
+            a3_r.append(g_d1_u32[r_hi_c, k_col1])
+
+        smem = cmem.SmemAllocator()
+        s_b = smem.allocate_tensor(
+            cutlass.Uint32,
+            cute.make_layout((_TC_BN, _TC_SMEM_STRIDE), stride=(_TC_SMEM_STRIDE, 1)),
+            byte_alignment=16,
+        )
+        s_v2b = smem.allocate_tensor(
+            cutlass.Float32,
+            cute.make_layout((_TC_BN,), stride=(1,)),
+            byte_alignment=16,
+        )
+
+        # Split-N range over B2 in multiples of _TC_BN = 64
+        n_tiles_tot = (B2 + _TC_BN - 1) // _TC_BN
+        tiles_per_sp = (n_tiles_tot + splits - 1) // splits
+        t_start = sp * tiles_per_sp
+        t_end = t_start + tiles_per_sp
+        t_end = cutlass.select_(t_end < n_tiles_tot, t_end, n_tiles_tot)
+
+        neg_inf = cutlass.Float32(-1e9)
+        f_zero = cutlass.Float32(0.0)
+        v1_lo, i1_lo, v2_lo = neg_inf, cutlass.Int32(0), neg_inf
+        v1_hi, i1_hi, v2_hi = neg_inf, cutlass.Int32(0), neg_inf
+
+        d2_base = g_d2_u32.iterator.toint()
+        ld_row_loc = tidx >> 4  # 0..7
+        ld_col_v4 = tidx & 15   # 0..15 -> u32 col = ld_col_v4 * 4
+        ld_col_u32 = ld_col_v4 * 4
+        c_off0 = tid_in_grp * 2
+        c_off1 = c_off0 + 1
+
+        t_iv = t_start
+        while t_iv < t_end:
+            col0 = t_iv * _TC_BN
+            # Coalesced 128-bit B-tile load: 8 waves x 8 rows = 64 rows x 64 u32
+            for wv in cutlass.range_constexpr(8):
+                r_loc = wv * 8 + ld_row_loc
+                r_glob = col0 + r_loc
+                r_safe = cutlass.select_(r_glob < B2, r_glob, B2 - 1)
+                off_u32 = cutlass.Int64(r_safe) * cutlass.Int64(64) + cutlass.Int64(ld_col_u32)
+                w0, w1, w2, w3 = ptx_ld_global_nc_v4_u32(d2_base, off_u32)
+                s_b[r_loc, ld_col_u32] = w0
+                s_b[r_loc, ld_col_u32 + 1] = w1
+                s_b[r_loc, ld_col_u32 + 2] = w2
+                s_b[r_loc, ld_col_u32 + 3] = w3
+
+            if tidx < _TC_BN:
+                cg = col0 + tidx
+                cg_safe = cutlass.select_(cg < B2, cg, B2 - 1)
+                s_v2b[tidx] = cutlass.select_(cg < B2, g_v2b[cg_safe], neg_inf)
+
+            cute.arch.sync_threads()
+
+            # 8 n-strips of 8 columns each (64 columns total) with 0% SMEM bank conflicts
+            for ns in cutlass.range_constexpr(8):
+                c0, c1, c2, c3 = f_zero, f_zero, f_zero, f_zero
+                b_row = ns * 8 + group_id
+                for kt in cutlass.range_constexpr(8):
+                    bk0 = kt * 8 + tid_in_grp
+                    b0 = s_b[b_row, bk0]
+                    b1 = s_b[b_row, bk0 + 4]
+                    c0, c1, c2, c3 = ptx_mma_m16n8k16_f16_f32(
+                        a0_r[kt], a1_r[kt], a2_r[kt], a3_r[kt], b0, b1, c0, c1, c2, c3
+                    )
+
+                loc_j0 = ns * 8 + c_off0
+                loc_j1 = ns * 8 + c_off1
+                bias0 = s_v2b[loc_j0]
+                bias1 = s_v2b[loc_j1]
+                col_j0 = col0 + loc_j0
+                col_j1 = col0 + loc_j1
+
+                s0 = c0 + bias0
+                gt = s0 > v1_lo
+                if cutlass.const_expr(not top1_only):
+                    v2_lo = cutlass.select_(gt, v1_lo, cute.arch.fmax(v2_lo, s0))
+                v1_lo = cutlass.select_(gt, s0, v1_lo)
+                i1_lo = cutlass.select_(gt, col_j0, i1_lo)
+
+                s1 = c1 + bias1
+                gt = s1 > v1_lo
+                if cutlass.const_expr(not top1_only):
+                    v2_lo = cutlass.select_(gt, v1_lo, cute.arch.fmax(v2_lo, s1))
+                v1_lo = cutlass.select_(gt, s1, v1_lo)
+                i1_lo = cutlass.select_(gt, col_j1, i1_lo)
+
+                s2 = c2 + bias0
+                gt = s2 > v1_hi
+                if cutlass.const_expr(not top1_only):
+                    v2_hi = cutlass.select_(gt, v1_hi, cute.arch.fmax(v2_hi, s2))
+                v1_hi = cutlass.select_(gt, s2, v1_hi)
+                i1_hi = cutlass.select_(gt, col_j0, i1_hi)
+
+                s3 = c3 + bias1
+                gt = s3 > v1_hi
+                if cutlass.const_expr(not top1_only):
+                    v2_hi = cutlass.select_(gt, v1_hi, cute.arch.fmax(v2_hi, s3))
+                v1_hi = cutlass.select_(gt, s3, v1_hi)
+                i1_hi = cutlass.select_(gt, col_j1, i1_hi)
+
+            cute.arch.sync_threads()
+            t_iv = t_iv + 1
+
+        # Final 4-lane butterfly reduction per row (no SMEM, no barrier!)
+        v1_lo, i1_lo, v2_lo = _group4_top2_reduce(v1_lo, i1_lo, v2_lo, top1_only)
+        v1_hi, i1_hi, v2_hi = _group4_top2_reduce(v1_hi, i1_hi, v2_hi, top1_only)
+
+        if tid_in_grp == 0:
+            if r_lo < B1:
+                g_oi1[sp, r_lo] = i1_lo
+                g_ov1[sp, r_lo] = v1_lo
+                if cutlass.const_expr(not top1_only):
+                    g_ov2[sp, r_lo] = v2_lo
+            if r_hi < B1:
+                g_oi1[sp, r_hi] = i1_hi
+                g_ov1[sp, r_hi] = v1_hi
+                if cutlass.const_expr(not top1_only):
+                    g_ov2[sp, r_hi] = v2_hi
+
+    @cute.jit
+    def _cute_fused_top2_tc128_launch(
+        stream: cuda.CUstream,
+        g_d1_u32: cute.Tensor,
+        g_d2_u32: cute.Tensor,
+        g_v2b: cute.Tensor,
+        g_oi1: cute.Tensor,
+        g_ov1: cute.Tensor,
+        g_ov2: cute.Tensor,
+        splits: cutlass.Constexpr[int] = 1,
+        top1_only: cutlass.Constexpr[bool] = False,
+    ):
+        B1 = g_d1_u32.shape[0]
+        grid_x = (B1 + _TC_BM - 1) // _TC_BM
+        _cute_fused_top2_tc128_kernel(
+            g_d1_u32, g_d2_u32, g_v2b, g_oi1, g_ov1, g_ov2, splits, top1_only
+        ).launch(
+            grid=(grid_x, splits, 1),
+            block=(_MATCH_TX, 1, 1),
+            stream=stream,
+        )
+
     @cute.kernel
     def _cute_pnp_msac_kernel(
         g_Rs: cute.Tensor,
@@ -1148,6 +1365,108 @@ def _cute_col_argmax_val_split(
     return pi[best_sp, cols], pv[best_sp, cols]
 
 
+def _choose_tc_split_n(B1: int, B2: int) -> int:
+    """Choose Split-N over ``B2`` to saturate wide GPU grids (108-160 SMs)."""
+    n_tiles = (B2 + 63) // 64
+    if n_tiles < 4:
+        return 1
+    m_blocks = (B1 + 63) // 64
+    for sp in (8, 4, 2):
+        if m_blocks * sp <= 512 and n_tiles >= 2 * sp:
+            return sp
+    return 1
+
+
+def _merge_tc_splits(
+    pi1: jnp.ndarray,
+    pv1: jnp.ndarray,
+    pv2: jnp.ndarray,
+    *,
+    top1_only: bool = False,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Merge ``(splits, B1)`` Split-N partial Top-2 results with lowest-index tie-breaking."""
+    splits = int(pi1.shape[0])
+    bi = pi1[0]
+    bv1 = pv1[0]
+    bv2 = pv2[0]
+    for s in range(1, splits):
+        sv1 = pv1[s]
+        si1 = pi1[s]
+        sv2 = pv2[s]
+        gt = (sv1 > bv1) | ((sv1 == bv1) & (si1 < bi))
+        if not top1_only:
+            bv2 = jnp.where(gt, jnp.maximum(bv1, sv2), jnp.maximum(bv2, sv1))
+        bv1 = jnp.where(gt, sv1, bv1)
+        bi = jnp.where(gt, si1, bi)
+    return bi, bv1, bv2
+
+
+def _cute_row_top2_tc128(
+    d1_u32: jnp.ndarray,
+    d2_u32: jnp.ndarray,
+    v2_bias: jnp.ndarray,
+    *,
+    top1_only: bool = False,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    B1 = int(d1_u32.shape[0])
+    B2 = int(d2_u32.shape[0])
+    splits = _choose_tc_split_n(B1, B2)
+    pi1, pv1, pv2 = cute_call(
+        _cute_fused_top2_tc128_launch,
+        output_shape_dtype=(
+            jax.ShapeDtypeStruct((splits, B1), jnp.int32),
+            jax.ShapeDtypeStruct((splits, B1), jnp.float32),
+            jax.ShapeDtypeStruct((splits, B1), jnp.float32),
+        ),
+        splits=splits,
+        top1_only=top1_only,
+    )(d1_u32, d2_u32, v2_bias)
+    if splits == 1:
+        return pi1[0], pv1[0], pv2[0]
+    return _merge_tc_splits(pi1, pv1, pv2, top1_only=top1_only)
+
+
+def cute_match_descriptors_top2_tensorcore(
+    desc1: jnp.ndarray,
+    desc2: jnp.ndarray,
+    valid1: jnp.ndarray,
+    valid2: jnp.ndarray,
+    cross_check: bool = True,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray | None]:
+    """Zero-HBM FP32-accum Tensor Core ``m16n8k16`` fused Top-2 + mutual cross-check (``D == 128``)."""
+    B1, D = int(desc1.shape[0]), int(desc1.shape[1])
+    B2 = int(desc2.shape[0])
+    if (
+        not has_cute_dsl()
+        or _is_ad_tracing(desc1, desc2)
+        or D != 128
+        or B1 < 2
+        or B2 < 2
+    ):
+        return cute_match_descriptors_top2(
+            desc1, desc2, valid1, valid2, cross_check=cross_check, use_fp16_tc=True
+        )
+
+    d1_16 = desc1.astype(jnp.float16)
+    d2_16 = desc2.astype(jnp.float16)
+    d1_u32 = jax.lax.bitcast_convert_type(d1_16.reshape(B1, 64, 2), jnp.uint32)
+    d2_u32 = jax.lax.bitcast_convert_type(d2_16.reshape(B2, 64, 2), jnp.uint32)
+    v2_bias = jnp.where(valid2, jnp.float32(0.0), jnp.float32(-1e9))
+
+    nn12, top1, top2 = _cute_row_top2_tc128(d1_u32, d2_u32, v2_bias, top1_only=False)
+    top1 = jnp.where(valid1 & (top1 > jnp.float32(-1e8)), top1, jnp.float32(-2.0))
+    top2 = jnp.where(valid1 & (top2 > jnp.float32(-1e8)), top2, jnp.float32(-2.0))
+    nn12 = jnp.where(valid1, nn12, jnp.int32(0))
+
+    if cross_check:
+        v1_bias = jnp.where(valid1, jnp.float32(0.0), jnp.float32(-1e9))
+        nn21_raw, _, _ = _cute_row_top2_tc128(d2_u32, d1_u32, v1_bias, top1_only=True)
+        nn21: Optional[jnp.ndarray] = jnp.where(valid2, nn21_raw, jnp.int32(0))
+    else:
+        nn21 = None
+    return nn12, top1, top2, nn21
+
+
 def cute_match_descriptors_top2(
     desc1: jnp.ndarray,
     desc2: jnp.ndarray,
@@ -1156,7 +1475,7 @@ def cute_match_descriptors_top2(
     cross_check: bool = True,
     use_fp16_tc: bool = False,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray | None]:
-    """Single-GEMM CuTe DSL descriptor Top-2 + mutual cross-check (on-chip warp reduction)."""
+    """Single-GEMM / Zero-HBM Tensor Core CuTe DSL descriptor Top-2 + mutual cross-check."""
     prec = (
         jax.lax.DotAlgorithmPreset.F16_F16_F32
         if use_fp16_tc
@@ -1173,6 +1492,19 @@ def cute_match_descriptors_top2(
         and B1 >= 2
         and B2 >= 2
     ):
+        # Zero-HBM FP32-accum m16n8k16 Tensor Core fast path when sim spills L2 (D == 128)
+        if (
+            (use_fp16_tc or (desc1.dtype == jnp.float16 and desc2.dtype == jnp.float16))
+            and D == 128
+            and (
+                (not cross_check and B1 * B2 >= 2560 * 2560)
+                or (cross_check and B1 * B2 >= 4096 * 4096)
+            )
+        ):
+            return cute_match_descriptors_top2_tensorcore(
+                desc1, desc2, valid1, valid2, cross_check=cross_check
+            )
+
         v2_s = valid2.astype(jnp.float32)
         v2_b = jnp.where(valid2, jnp.float32(0.0), jnp.float32(-2.0))
         v1_s = valid1.astype(jnp.float32)
@@ -1388,6 +1720,7 @@ __all__ = [
     "cute_homography_msac_scores",
     "cute_local_correlation_nhwc",
     "cute_match_descriptors_top2",
+    "cute_match_descriptors_top2_tensorcore",
     "cute_pnp_msac_scores",
     "cute_sampson_msac_scores",
 ]

@@ -49,6 +49,7 @@ ALL_SUBCOMMANDS: Tuple[str, ...] = (
 )
 
 _NO_JAX_COMMANDS = frozenset({"help", "version", "export-config"})
+_ONE_SHOT_CLI_COMMANDS = frozenset({"reconstruct", "extract", "match", "sfm", "dense", "ba", "mesh"})
 _PRESETS = PIPELINE_PRESETS
 _STAGE_PRESETS = tuple(p for p in PIPELINE_PRESETS if p != "romav2_dino")
 
@@ -87,7 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--images", required=True, help="Input image directory")
     p.add_argument("--workspace", required=True, help="Output workspace directory")
     p.add_argument("--mapper", choices=("incremental", "global", "hierarchical"), default="incremental")
-    p.add_argument("--mesher", choices=("poisson", "delaunay", "both", "none"), default="poisson")
+    p.add_argument("--mesher", choices=("poisson", "delaunay", "tsdf", "both", "none"), default="poisson")
     p.add_argument("--dense", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable dense MVS")
     p.add_argument("--masks", type=str, default=None, help="Optional mask directory")
     p.add_argument("--single-camera-per-folder", action="store_true")
@@ -103,7 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--scenes-dir", type=str, default=None, help="Directory containing per-scene subdirectories")
     pb.add_argument("--output-dir", type=str, default=None, help="Output parent workspace directory for --scenes-dir")
     pb.add_argument("--mapper", choices=("incremental", "global", "hierarchical"), default="incremental")
-    pb.add_argument("--mesher", choices=("poisson", "delaunay", "both", "none"), default="poisson")
+    pb.add_argument("--mesher", choices=("poisson", "delaunay", "tsdf", "both", "none"), default="poisson")
     pb.add_argument("--dense", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable dense MVS")
     pb.add_argument("--aot-cache", type=str, default=None, help="Optional .jaxaot cache directory")
     pb.add_argument("--worker", type=str, default=None, help="Unix socket of a running 'pallax serve' worker")
@@ -116,12 +117,18 @@ def build_parser() -> argparse.ArgumentParser:
     psrv = sub.add_parser("serve", help="Run a resident warm-GPU Pallax worker over Unix socket or stdio JSONL")
     psrv.add_argument("--socket", type=str, default=None, help="Unix domain socket path to listen on (or query)")
     psrv.add_argument("--stdio", action="store_true", help="Serve JSONL requests over stdin/stdout instead of a Unix socket")
+    psrv.add_argument(
+        "--gpus",
+        type=str,
+        default=None,
+        help="Comma-separated GPU IDs to spawn a concurrent multi-GPU PallaxServerPool (e.g. '0,1')",
+    )
     psrv.add_argument("--ping", action="store_true", help="Ping a running worker at --socket and print status JSON")
     psrv.add_argument("--shutdown", action="store_true", help="Gracefully stop a running worker at --socket")
     psrv.add_argument("--warmup-images", type=str, default=None, help="Optional image directory to pre-warm exact shapes on startup")
     psrv.add_argument("--warmup-synthetic", action="store_true", help="Pre-warm JAX/GPU runtime with a tiny synthetic scene on startup")
     psrv.add_argument("--mapper", choices=("incremental", "global", "hierarchical"), default="incremental")
-    psrv.add_argument("--mesher", choices=("poisson", "delaunay", "both", "none"), default="poisson")
+    psrv.add_argument("--mesher", choices=("poisson", "delaunay", "tsdf", "both", "none"), default="poisson")
     psrv.add_argument("--dense", action=argparse.BooleanOptionalAction, default=None, help="Default dense MVS setting")
     psrv.add_argument("--aot-cache", type=str, default=None, help="Optional .jaxaot cache directory")
     psrv.add_argument("--max-requests", type=int, default=None, help="Exit cleanly after handling N requests")
@@ -141,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
         if stage_name == "sfm":
             ps.add_argument("--mapper", choices=("incremental", "global", "hierarchical"), default="incremental")
         if stage_name == "dense":
-            ps.add_argument("--mesher", choices=("poisson", "delaunay", "both", "none"), default="poisson")
+            ps.add_argument("--mesher", choices=("poisson", "delaunay", "tsdf", "both", "none"), default="poisson")
             ps.add_argument("--masks", type=str, default=None, help="Optional foreground mask directory")
         if stage_name == "extract":
             ps.add_argument("--masks", type=str, default=None, help="Optional feature mask directory")
@@ -249,6 +256,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmds.cmd_worker_dispatch(cmd, args, extra)
 
     if cmd not in _NO_JAX_COMMANDS and cmd != "info":
+        import os
+
+        if cmd in _ONE_SHOT_CLI_COMMANDS and "XLA_PYTHON_CLIENT_PREALLOCATE" not in os.environ:
+            _cli_pre = os.environ.get("PALLAX_CLI_PREALLOCATE", "").strip().lower()
+            if _cli_pre not in ("1", "true", "on", "yes"):
+                os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+
         import numpy as np
 
         from pallax.kernels.runtime import configure_jax_runtime

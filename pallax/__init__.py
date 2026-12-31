@@ -164,6 +164,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "generate_synthetic_dataset": ("pallax.io.model_tools", "generate_synthetic_dataset"),
     "BatchJobResult": ("pallax.worker", "BatchJobResult"),
     "PallaxServer": ("pallax.worker", "PallaxServer"),
+    "PallaxServerPool": ("pallax.worker", "PallaxServerPool"),
     "PallaxWorker": ("pallax.worker", "PallaxWorker"),
     "PipelineResult": ("pallax.pipeline", "PipelineResult"),
     "reconstruct_batch": ("pallax.worker", "reconstruct_batch"),

@@ -483,6 +483,24 @@ class _TrackOperationsMixin:
             pairs, run_completion=True, completion_seed_ids={img_id}, completion_rounds=1
         )
 
+    def triangulate_images_batch(self, img_ids: List[int]) -> int:
+        """Triangulate new 3D points for a batch of newly registered images in one GPU launch."""
+        if len(img_ids) == 1:
+            return self.triangulate_image(img_ids[0])
+        seen: Set[Tuple[int, int]] = set()
+        pairs: List[Tuple[int, int]] = []
+        for img_id in img_ids:
+            for nb in sorted(self.graph.neighbors[img_id]):
+                if nb not in self.poses or nb == img_id:
+                    continue
+                key = (img_id, nb) if img_id < nb else (nb, img_id)
+                if key not in seen:
+                    seen.add(key)
+                    pairs.append(key)
+        return self._triangulate_pairs_batch(
+            pairs, run_completion=True, completion_seed_ids=set(img_ids), completion_rounds=1
+        )
+
     def complete_and_merge_tracks(
         self,
         max_rounds: int = 2,
@@ -617,15 +635,19 @@ class _TrackOperationsMixin:
             pt_ids = sorted(pid for pid in target_pt_ids if pid in self.pts3d_xyz)
             if not pt_ids:
                 return 0
+            pt_ids_arr = np.asarray(pt_ids, dtype=np.int64)
         else:
-            pt_ids = sorted(self.pts3d_xyz.keys())
+            pt_ids_arr = np.fromiter(self.pts3d_tracks.keys(), dtype=np.int64, count=len(self.pts3d_tracks))
+            if pt_ids_arr.size == 0:
+                return 0
+            pt_ids_arr.sort()
+            pt_ids = pt_ids_arr.tolist()
 
         img_ids = sorted(self.poses.keys())
         if not img_ids:
             return 0
 
         img_to_idx = {iid: idx for idx, iid in enumerate(img_ids)}
-        pt_ids_arr = np.asarray(pt_ids, dtype=np.int64)
         obs_i_arr, obs_p_arr, obs_kp_arr = self._pack_track_observations_fast(img_to_idx, pt_ids_arr)
         if not len(obs_i_arr):
             return 0

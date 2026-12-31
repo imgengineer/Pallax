@@ -56,6 +56,7 @@ class RoMaV2CachedImage:
     v1_hr: Optional[np.ndarray] = None
     v2_hr: Optional[np.ndarray] = None
     v4_hr: Optional[np.ndarray] = None
+    dev_entry: Optional[Tuple[jax.Array, ...]] = None
 
 
 def _preprocess_rgb_batch_nhwc_gpu(rgb_bhwc: jax.Array, H_out: int, W_out: int) -> jax.Array:
@@ -630,8 +631,9 @@ class RoMaV2JAX:
         *,
         batch_size: Optional[int] = None,
         store_dtype: object = np.float16,
+        keep_on_device: bool = False,
     ) -> List[RoMaV2CachedImage]:
-        """Batched GPU encoding with fused preprocess+DINO+VGG+cast and 2-deep async double-buffering."""
+        """Batched GPU encoding with fused preprocess+DINO+VGG+cast, 2-deep async D2H, or GPU-resident cache."""
         n = len(rgbs)
         if n == 0:
             return []
@@ -676,6 +678,79 @@ class RoMaV2JAX:
                 else None
             )
             return img_lr, img_hr, True
+
+        if keep_on_device:
+            # Zero-feature-D2H fast path: keep (f0, f1, v4, v2, v1[, h4, h2, h1]) resident on GPU
+            # and asynchronously fetch ONLY the tiny (B, 2*D) global retrieval descriptor!
+            def _enqueue_dev():
+                for chunk_idx, padded_idx, real_n in iter_padded_chunks(list(range(n)), bs):
+                    img_lr_in, img_hr_in, is_preproc = _prep_chunk(padded_idx)
+                    lr_out = _romav2_encode_lr_jit(
+                        dino_gd,
+                        dino_st,
+                        vgg_gd,
+                        vgg_st,
+                        img_lr_in,
+                        out_h=self.H_lr,
+                        out_w=self.W_lr,
+                        store_fp16=store_fp16,
+                        is_preproc=is_preproc,
+                    )
+                    if has_hr and img_hr_in is not None and self.H_hr is not None and self.W_hr is not None:
+                        hr_out = _romav2_encode_hr_jit(
+                            vgg_gd,
+                            vgg_st,
+                            img_hr_in,
+                            out_h=self.H_hr,
+                            out_w=self.W_hr,
+                            store_fp16=store_fp16,
+                            is_preproc=is_preproc,
+                        )
+                    else:
+                        hr_out = None
+                    yield (chunk_idx, real_n, lr_out, hr_out), lr_out[2]
+
+            empty_f = np.empty((0,), dtype=store_dtype)
+            out_dev: List[RoMaV2CachedImage] = []
+            for (chunk_idx, real_n, lr_out, hr_out), g_h in iter_async_device_get(_enqueue_dev(), prefetch=2):
+                g_np = np.asarray(g_h, dtype=np.float32)[:real_n]
+                f0_d, f1_d, _g_d, v1_d, v2_d, v4_d = lr_out
+                for k, orig_idx in enumerate(chunk_idx):
+                    osize = orig_sizes[orig_idx] if orig_sizes is not None else None
+                    ow, oh = (
+                        (int(osize[0]), int(osize[1]))
+                        if osize is not None
+                        else (int(rgbs[orig_idx].shape[1]), int(rgbs[orig_idx].shape[0]))
+                    )
+                    if hr_out is not None:
+                        h1_d, h2_d, h4_d = hr_out
+                        dev_tuple: Tuple[jax.Array, ...] = (
+                            f0_d[k : k + 1], f1_d[k : k + 1],
+                            v4_d[k : k + 1], v2_d[k : k + 1], v1_d[k : k + 1],
+                            h4_d[k : k + 1], h2_d[k : k + 1], h1_d[k : k + 1],
+                        )
+                    else:
+                        dev_tuple = (
+                            f0_d[k : k + 1], f1_d[k : k + 1],
+                            v4_d[k : k + 1], v2_d[k : k + 1], v1_d[k : k + 1],
+                        )
+                    out_dev.append(
+                        RoMaV2CachedImage(
+                            f0=empty_f,
+                            f1=empty_f,
+                            global_desc=g_np[k],
+                            v1_lr=empty_f,
+                            v2_lr=empty_f,
+                            v4_lr=empty_f,
+                            orig_w=ow,
+                            orig_h=oh,
+                            v1_hr=empty_f if hr_out is not None else None,
+                            v2_hr=empty_f if hr_out is not None else None,
+                            v4_hr=empty_f if hr_out is not None else None,
+                            dev_entry=dev_tuple,
+                        )
+                    )
+            return out_dev
 
         def _enqueue_encode():
             for chunk_idx, padded_idx, real_n in iter_padded_chunks(list(range(n)), bs):
@@ -758,26 +833,36 @@ class RoMaV2JAX:
             self.H_hr is not None
             and self.W_hr is not None
             and all(
-                a.v1_hr is not None and a.v2_hr is not None and a.v4_hr is not None
-                and b.v1_hr is not None and b.v2_hr is not None and b.v4_hr is not None
-                for a, b in pairs_cached
+                (a.dev_entry is not None and len(a.dev_entry) >= 8)
+                or (a.v1_hr is not None and a.v2_hr is not None and a.v4_hr is not None)
+                for a, _ in pairs_cached
+            )
+            and all(
+                (b.dev_entry is not None and len(b.dev_entry) >= 8)
+                or (b.v1_hr is not None and b.v2_hr is not None and b.v4_hr is not None)
+                for _, b in pairs_cached
             )
         )
         bs = max(1, int(batch_size)) if batch_size is not None else self._default_pair_batch_size(has_hr)
 
         sample_a = pairs_cached[0][0]
-        item_bytes = sum(
-            arr.nbytes
-            for arr in (
-                sample_a.f0, sample_a.f1, sample_a.v1_lr, sample_a.v2_lr, sample_a.v4_lr,
-                sample_a.v1_hr, sample_a.v2_hr, sample_a.v4_hr,
+        if sample_a.dev_entry is not None:
+            item_bytes = sum(int(a.size) * int(a.dtype.itemsize) for a in sample_a.dev_entry)
+        else:
+            item_bytes = sum(
+                arr.nbytes
+                for arr in (
+                    sample_a.f0, sample_a.f1, sample_a.v1_lr, sample_a.v2_lr, sample_a.v4_lr,
+                    sample_a.v1_hr, sample_a.v2_hr, sample_a.v4_hr,
+                )
+                if arr is not None
             )
-            if arr is not None
-        )
         max_entries = max(2 * bs, int(max_gpu_cache_bytes) // max(1, item_bytes))
         dev_cache: "OrderedDict[int, Tuple[jax.Array, ...]]" = OrderedDict()
 
         def _get_dev(img: RoMaV2CachedImage) -> Tuple[jax.Array, ...]:
+            if img.dev_entry is not None:
+                return img.dev_entry
             key = id(img)
             hit = dev_cache.get(key)
             if hit is not None:

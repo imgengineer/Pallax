@@ -278,9 +278,9 @@ def _run_rig_ba_lm_gpu(
                 W_Vinv_WT = jnp.transpose(WVinv, (1, 0, 2)).reshape(D_c, 3 * N_p) @ W_T_mat
                 S = jnp.where(active_outer > 0.5, U_mat + jnp.diag(Ud) - W_Vinv_WT, inactive_diag)
                 S = 0.5 * (S + S.T)
-                L = jnp.linalg.cholesky(S)
-                dxc_sol = jax.scipy.linalg.cho_solve((L, True), rhs_c)
-                extra_ok = jnp.all(jnp.isfinite(L)) & jnp.all(jnp.isfinite(dxc_sol))
+                from pallax.kernels.mosaic.linalg import solve_spd_dense_gpu
+
+                dxc_sol, extra_ok = solve_spd_dense_gpu(S, rhs_c)
                 dxc_raw = jnp.where(extra_ok & (active_c > 0.5), dxc_sol, jnp.zeros_like(dxc_sol))
                 WT_dxc = jnp.einsum("pdj,d->pj", W_T, dxc_raw)
                 dxp_raw = -jnp.einsum("pij,pj->pi", Vinv, gp + WT_dxc)

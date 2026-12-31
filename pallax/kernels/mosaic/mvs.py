@@ -74,6 +74,13 @@ def mosaic_mvs_precompute_ref_bilateral(
             ptx_rsqrt_approx,
         )
 
+        if _mk.has_tma_mosaic_gpu() and r <= 3:
+            from .blackwell import mosaic_tma_mvs_bilateral_precompute
+
+            return mosaic_tma_mvs_bilateral_precompute(
+                ref_gray_c, r, st, sigma_spatial, sigma_color
+            )
+
         if has_inline_mgpu():
             # Zero-pad, zero-slice LoweringSemantics.Lane kernel (backported from CuTe DSL: ~2.5x faster!)
             inv_2ss2_arr = jnp.asarray(1.0 / (2.0 * sigma_spatial * sigma_spatial), dtype=jnp.float32)

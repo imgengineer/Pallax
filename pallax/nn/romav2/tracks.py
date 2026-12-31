@@ -305,6 +305,8 @@ def merge_dense_matches_to_sfm_tracks(
 
 
 def _romav2_cached_nbytes(c: RoMaV2CachedImage) -> int:
+    if c.dev_entry is not None:
+        return int(sum(int(a.size) * int(a.dtype.itemsize) for a in c.dev_entry) + c.global_desc.nbytes)
     total = int(
         c.f0.nbytes + c.f1.nbytes + c.global_desc.nbytes
         + c.v1_lr.nbytes + c.v2_lr.nbytes + c.v4_lr.nbytes
@@ -319,19 +321,33 @@ def _romav2_cached_nbytes(c: RoMaV2CachedImage) -> int:
 
 
 def _save_romav2_cached(path: Path, c: RoMaV2CachedImage) -> None:
+    if c.dev_entry is not None and c.f0.size == 0:
+        fetched = jax.device_get(c.dev_entry)
+        f0 = np.asarray(fetched[0])[0]
+        f1 = np.asarray(fetched[1])[0]
+        v4_lr = np.asarray(fetched[2])[0]
+        v2_lr = np.asarray(fetched[3])[0]
+        v1_lr = np.asarray(fetched[4])[0]
+        v4_hr = np.asarray(fetched[5])[0] if len(fetched) >= 8 else None
+        v2_hr = np.asarray(fetched[6])[0] if len(fetched) >= 8 else None
+        v1_hr = np.asarray(fetched[7])[0] if len(fetched) >= 8 else None
+    else:
+        f0, f1 = c.f0, c.f1
+        v1_lr, v2_lr, v4_lr = c.v1_lr, c.v2_lr, c.v4_lr
+        v1_hr, v2_hr, v4_hr = c.v1_hr, c.v2_hr, c.v4_hr
     payload = {
-        "f0": c.f0,
-        "f1": c.f1,
+        "f0": f0,
+        "f1": f1,
         "global_desc": c.global_desc,
-        "v1_lr": c.v1_lr,
-        "v2_lr": c.v2_lr,
-        "v4_lr": c.v4_lr,
+        "v1_lr": v1_lr,
+        "v2_lr": v2_lr,
+        "v4_lr": v4_lr,
         "orig_wh": np.array([c.orig_w, c.orig_h], dtype=np.int32),
     }
-    if c.v1_hr is not None and c.v2_hr is not None and c.v4_hr is not None:
-        payload["v1_hr"] = c.v1_hr
-        payload["v2_hr"] = c.v2_hr
-        payload["v4_hr"] = c.v4_hr
+    if v1_hr is not None and v2_hr is not None and v4_hr is not None:
+        payload["v1_hr"] = v1_hr
+        payload["v2_hr"] = v2_hr
+        payload["v4_hr"] = v4_hr
     with open(path, "wb") as f:
         np.savez(f, **payload)
 
@@ -368,6 +384,7 @@ def extract_and_match_romav2_collection(
 ) -> Tuple[Dict[int, ImageFeatures], Dict[Tuple[int, int], np.ndarray], Dict[int, np.ndarray]]:
     """Run RoMa v2 over an image collection with memory-bounded cache, on-GPU sampling & track merging."""
     from pallax.features.matching import retrieve_pairs_from_global_descriptors
+    from pallax.kernels.runtime import is_gpu_backend
 
     iids = sorted(rgb_map.keys())
     if not iids:
@@ -410,6 +427,13 @@ def extract_and_match_romav2_collection(
         _put_cached(iid, entry)
         return entry
 
+    # Keep encoded DINOv3+VGG features resident on GPU when collection fits comfortably in 1 GiB
+    # VRAM (eliminates 100% of multi-GB encode D2H + pair-match H2D round-trips!).
+    est_bytes_per_img = int(matcher_model.H_lr * matcher_model.W_lr * 240)
+    if matcher_model.H_hr is not None and matcher_model.W_hr is not None:
+        est_bytes_per_img += int(matcher_model.H_hr * matcher_model.W_hr * 200)
+    keep_dev_resident = is_gpu_backend() and (len(iids) * max(est_bytes_per_img, 1) <= 1024 * 1024 * 1024)
+
     try:
         enc_chunk = 8
         for start in range(0, len(iids), enc_chunk):
@@ -418,6 +442,7 @@ def extract_and_match_romav2_collection(
                 [rgb_map[iid] for iid in sub_ids],
                 orig_sizes=[orig_sizes[iid] for iid in sub_ids],
                 store_dtype=np.float16,
+                keep_on_device=keep_dev_resident,
             )
             for iid, c in zip(sub_ids, enc_list):
                 global_descs[iid] = c.global_desc

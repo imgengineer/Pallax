@@ -48,6 +48,9 @@ from .blackwell import (
     mosaic_homography_msac_scores_tma,
     mosaic_match_descriptors_top2_tensorcore,
     mosaic_sampson_msac_scores_tma,
+    mosaic_tma_local_correlation_nhwc,
+    mosaic_tma_mvs_bilateral_precompute,
+    mosaic_tma_separable_blur_2d,
 )
 from .caspar import (
     mosaic_caspar_tiled_bc_linearize,
@@ -61,6 +64,12 @@ from .geometry import (
     mosaic_match_descriptors_top2,
     mosaic_pnp_msac_scores,
     mosaic_sampson_msac_scores,
+)
+from .linalg import (
+    mosaic_ldlt_solve_batched_f64,
+    mosaic_ldlt_solve_f64,
+    solve_spd_dense_batched_gpu,
+    solve_spd_dense_gpu,
 )
 from .mvs import (
     mosaic_mvs_eval_cost_pair,
@@ -112,6 +121,8 @@ __all__ = [
     "mosaic_dog_extrema_3d",
     "mosaic_homography_msac_scores",
     "mosaic_homography_msac_scores_tma",
+    "mosaic_ldlt_solve_batched_f64",
+    "mosaic_ldlt_solve_f64",
     "mosaic_local_correlation_nhwc",
     "mosaic_match_descriptors_top2",
     "mosaic_match_descriptors_top2_tensorcore",
@@ -125,5 +136,10 @@ __all__ = [
     "mosaic_separable_blur_2d_dynamic",
     "mosaic_sift_descriptor_hist_128",
     "mosaic_sift_orientation_hist_peaks",
+    "mosaic_tma_local_correlation_nhwc",
+    "mosaic_tma_mvs_bilateral_precompute",
+    "mosaic_tma_separable_blur_2d",
     "pack_mvs_src_quads",
+    "solve_spd_dense_batched_gpu",
+    "solve_spd_dense_gpu",
 ]

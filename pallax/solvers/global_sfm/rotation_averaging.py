@@ -537,9 +537,10 @@ def _solve_global_rotations_jit(
             else:
                 H_damped = H_active_base + jnp.diag(jnp.where(active_mask, lam_t * diag, 0.0))
                 H_damped = 0.5 * (H_damped + H_damped.T)
-                L_chol = jnp.linalg.cholesky(H_damped)
-                chol_ok = jnp.all(jnp.isfinite(L_chol))
-                dw_raw = -jax.scipy.linalg.cho_solve((L_chol, True), g_vec)
+                from pallax.kernels.mosaic.linalg import solve_spd_dense_gpu
+
+                dw_sol, chol_ok = solve_spd_dense_gpu(H_damped, g_vec)
+                dw_raw = -dw_sol
                 dw = jnp.where(active_mask, dw_raw, 0.0)
 
             dw_finite = chol_ok & jnp.all(jnp.isfinite(dw))

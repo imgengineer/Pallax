@@ -1518,70 +1518,94 @@ class IncrementalSfMMapper(_TrackOperationsMixin):
                 candidates = self._find_next_images(min_vis_override=min_vis)
                 if not candidates:
                     continue
+                batch_cap = (
+                    max(1, int(getattr(self.cfg, "batch_reg_max_images", 1)))
+                    if (not relaxed_mode and len(self.poses) >= 6)
+                    else 1
+                )
+                strong_vis_min = max(60, 3 * int(self.cfg.abs_pose_min_num_inliers))
+                batch_reg_ids: List[int] = []
                 for cand_id, _score in candidates:
+                    if batch_reg_ids:
+                        if len(batch_reg_ids) >= batch_cap:
+                            break
+                        n_vis_c = self._unreg_num_vis_kpts.get(cand_id, 0)
+                        grid_c = self._unreg_grid_counts.get(cand_id)
+                        n_cells_c = (
+                            (16 - grid_c.count(0))
+                            if isinstance(grid_c, list)
+                            else (int(np.count_nonzero(grid_c)) if grid_c is not None else 0)
+                        )
+                        if n_vis_c < strong_vis_min or n_cells_c < 10:
+                            break
                     step += 1
                     if self.register_next_image(cand_id, step_idx=step, relaxed=relaxed_mode):
-                        n_new = self.triangulate_image(cand_id)
+                        batch_reg_ids.append(cand_id)
+                        if len(batch_reg_ids) >= batch_cap:
+                            break
+                if batch_reg_ids:
+                    n_new = self.triangulate_images_batch(batch_reg_ids)
+                    for reg_id in batch_reg_ids:
                         if self.rig_specs:
-                            self._register_rig_siblings(cand_id, verbose=verbose)
-                        if self.pose_priors and not self._prior_aligned:
-                            self._maybe_align_to_pose_priors()
-                        # Pre-evaluate Global BA trigger so we skip redundant Local BA when
-                        # Global BA runs immediately on the same small/early camera set.
+                            self._register_rig_siblings(reg_id, verbose=verbose)
+                    if self.pose_priors and not self._prior_aligned:
+                        self._maybe_align_to_pose_priors()
+                    # Pre-evaluate Global BA trigger so we skip redundant Local BA when
+                    # Global BA runs immediately on the same small/early camera set.
+                    n_imgs = len(self.poses)
+                    n_pts = len(self.pts3d_xyz)
+                    img_growth_hit = n_imgs >= int(np.ceil(last_global_ba_imgs * self.cfg.global_ba_ratio))
+                    pts_ratio = (
+                        self.cfg.global_ba_points_ratio
+                        if n_imgs <= 12
+                        else max(self.cfg.global_ba_points_ratio, 1.25)
+                    )
+                    trigger_global_ba = (
+                        n_imgs - last_global_ba_imgs >= self.cfg.global_ba_freq_images
+                        or img_growth_hit
+                        or n_pts >= int(np.ceil(last_global_ba_pts * pts_ratio))
+                    )
+                    if not (trigger_global_ba and n_imgs <= max(12, int(self.cfg.local_ba_num_images))):
+                        local_max_ref = 1 if trigger_global_ba else max(1, int(self.cfg.local_ba_max_refinements))
+                        local_pts: Set[int] = set()
+                        for _lref in range(local_max_ref):
+                            local_pts = self.run_local_ba(batch_reg_ids[-1])
+                            n_rem = self._filter_observations(target_pt_ids=local_pts)
+                            n_comp, n_mrg = self.complete_and_merge_tracks(
+                                max_rounds=1, target_img_ids=self._last_local_imgs | set(batch_reg_ids)
+                            )
+                            n_changed = n_rem + n_comp + n_mrg
+                            n_local_obs = max(
+                                sum(len(self.pts3d_tracks[p]) for p in local_pts if p in self.pts3d_tracks),
+                                1,
+                            )
+                            if n_changed < 5 or (n_changed / float(n_local_obs)) < 0.005:
+                                break
                         n_imgs = len(self.poses)
                         n_pts = len(self.pts3d_xyz)
-                        img_growth_hit = n_imgs >= int(np.ceil(last_global_ba_imgs * self.cfg.global_ba_ratio))
-                        pts_ratio = (
-                            self.cfg.global_ba_points_ratio
-                            if n_imgs <= 12
-                            else max(self.cfg.global_ba_points_ratio, 1.25)
-                        )
                         trigger_global_ba = (
                             n_imgs - last_global_ba_imgs >= self.cfg.global_ba_freq_images
                             or img_growth_hit
                             or n_pts >= int(np.ceil(last_global_ba_pts * pts_ratio))
                         )
-                        if not (trigger_global_ba and n_imgs <= max(12, int(self.cfg.local_ba_num_images))):
-                            local_max_ref = 1 if trigger_global_ba else max(1, int(self.cfg.local_ba_max_refinements))
-                            local_pts: Set[int] = set()
-                            for _lref in range(local_max_ref):
-                                local_pts = self.run_local_ba(cand_id)
-                                n_rem = self._filter_observations(target_pt_ids=local_pts)
-                                n_comp, n_mrg = self.complete_and_merge_tracks(
-                                    max_rounds=1, target_img_ids=self._last_local_imgs
-                                )
-                                n_changed = n_rem + n_comp + n_mrg
-                                n_local_obs = max(
-                                    sum(len(self.pts3d_tracks[p]) for p in local_pts if p in self.pts3d_tracks),
-                                    1,
-                                )
-                                if n_changed < 5 or (n_changed / float(n_local_obs)) < 0.005:
-                                    break
-                            n_imgs = len(self.poses)
-                            n_pts = len(self.pts3d_xyz)
-                            trigger_global_ba = (
-                                n_imgs - last_global_ba_imgs >= self.cfg.global_ba_freq_images
-                                or img_growth_hit
-                                or n_pts >= int(np.ceil(last_global_ba_pts * pts_ratio))
-                            )
-                        if verbose:
-                            print(
-                                f"[SfM] Registered image {cand_id} ({len(self.poses)}/{len(self.image_metas)}), "
-                                f"+{n_new} pts -> total {len(self.pts3d_xyz)} 3D pts"
-                            )
-                        registered_any = True
+                    if verbose:
+                        reg_label = str(batch_reg_ids[0]) if len(batch_reg_ids) == 1 else str(batch_reg_ids)
+                        print(
+                            f"[SfM] Registered image {reg_label} ({len(self.poses)}/{len(self.image_metas)}), "
+                            f"+{n_new} pts -> total {len(self.pts3d_xyz)} 3D pts"
+                        )
+                    registered_any = True
 
-                        if trigger_global_ba:
-                            self.run_global_ba()
-                            self._filter_observations()
-                            self._filter_bad_images(deregistered_once=deregistered_once)
-                            self.complete_and_merge_tracks(max_rounds=2)
-                            if (n_imgs - last_retri_imgs) >= max(3, int(0.15 * last_retri_imgs)):
-                                self.retriangulate_all(run_completion=False)
-                                last_retri_imgs = len(self.poses)
-                            last_global_ba_imgs = len(self.poses)
-                            last_global_ba_pts = len(self.pts3d_xyz)
-                        break
+                    if trigger_global_ba:
+                        self.run_global_ba()
+                        self._filter_observations()
+                        self._filter_bad_images(deregistered_once=deregistered_once)
+                        self.complete_and_merge_tracks(max_rounds=2)
+                        if (n_imgs - last_retri_imgs) >= max(3, int(0.15 * last_retri_imgs)):
+                            self.retriangulate_all(run_completion=False)
+                            last_retri_imgs = len(self.poses)
+                        last_global_ba_imgs = len(self.poses)
+                        last_global_ba_pts = len(self.pts3d_xyz)
                 if registered_any:
                     break
 
