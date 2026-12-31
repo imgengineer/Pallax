@@ -2,7 +2,7 @@
 
 # Pallax Documentation
 
-**Pallax** (`pallax`) is a high-performance 3D reconstruction engine built natively in **JAX, Flax NNX, and NVIDIA CUDA** — featuring a zero-SQLite pure functional in-memory API, a schema-driven CLI, custom **Pallas Mosaic GPU** CUDA kernels, fused SDPA attention, paper-exact **GLOMAP Global SfM**, and zero-PyTorch/ONNX neural vision frontends (**DINOv2/DINOv3**, **SuperPoint + LightGlue**, **ALIKED + LightGlue**, **SIFT + LightGlue**, and dense **RoMa v2**), while remaining 100% interoperable with **COLMAP 4.2.1** SQLite `database.db` and binary/text sparse reconstructions.
+**Pallax** (`pallax`) is a high-performance 3D reconstruction engine built natively in **JAX, Flax NNX, and NVIDIA CUDA** — featuring a zero-SQLite pure functional in-memory API, a schema-driven CLI, custom **Pallas Mosaic GPU / NVIDIA CuTe DSL** CUDA kernels, fused SDPA attention, paper-exact **GLOMAP Global SfM**, and zero-PyTorch/ONNX neural vision frontends (**DINOv2/DINOv3**, **SuperPoint + LightGlue**, **ALIKED + LightGlue**, **SIFT + LightGlue**, and dense **RoMa v2**), while remaining 100% interoperable with **COLMAP 4.2.1** SQLite `database.db` and binary/text sparse reconstructions.
 
 > **Headless Engine Note**: `pallax` focuses on GPU batch throughput, functional research workflows, and CLI automation; it does not include a desktop GUI. All outputs (`database.db`, `sparse/0/{cameras,images,points3D}.{bin,txt}`, `fused.ply`, `meshed-*.ply`) open directly in official **COLMAP GUI**, **CloudCompare**, **MeshLab**, or **Blender**.
 
@@ -17,7 +17,7 @@
 | **Dense MVS & Surface Meshing** | All-12-model GPU undistortion & epipolar rectification, FP16-texture multiscale PatchMatch MVS, cross-view deduplicated fusion (`DiskLRUArrayCache`, masks, 3D bounding box), 3D cuFFT Screened Poisson & Delaunay meshing | [Tutorial](tutorial.md) · [Performance](performance.md) |
 | **Camera Models & Multi-Camera Rigs** | All 12 official camera models (IDs `0`–`11`, incl. `RAD_TAN_THIN_PRISM_FISHEYE`), unified 17-slot branchless JAX projection, rig calibration & joint Rig BA, native zero-overlap rig fusion in GLOMAP | [Cameras](cameras.md) · [Rigs](rigs.md) |
 | **COLMAP 4.2.1 Interop & CLI** | 11-table SQLite `database.db`, BIN/TXT sparse models, legacy exports (`NVM`, `BUNDLER`, `VRML`, `CAM`), schema-driven 13-subcommand CLI with JSON configs, presets, and dotted overrides | [Database](database.md) · [Formats](format.md) · [CLI](cli.md) |
-| **Python API & JAX Acceleration** | Pure in-memory functional API (`pallax.api`), frozen `ConfigBase`, `PipelineConfig.from_preset`, registered PyTrees, Pallas Mosaic GPU (`sm_75`–`sm_120`), `jax.export` AOT cache, multi-GPU `jax.sharding` SPMD | [Python API](python_api.md) · [Performance](performance.md) |
+| **Python API & JAX Acceleration** | Pure in-memory functional API (`pallax.api`), frozen `ConfigBase`, `PipelineConfig.from_preset`, registered PyTrees, Pallas Mosaic GPU (`sm_75`–`sm_120`) & NVIDIA CuTe DSL (`sm_80+`), `jax.export` AOT cache, multi-GPU `jax.sharding` SPMD | [Python API](python_api.md) · [Performance](performance.md) |
 
 ---
 
@@ -62,7 +62,7 @@
 - [Python API](python_api.md) — `pallax.api` functional interface, frozen configs, Flax NNX models, PyTrees, and `ColmapDatabase`
 
 ### Performance, Help & Citations
-- [Performance & Benchmarks](performance.md) — Mosaic GPU, fused SDPA, AOT/XLA caching, multi-GPU SPMD, and Tesla T4 benchmarks
+- [Performance & Benchmarks](performance.md) — Mosaic GPU / CuTe DSL, fused SDPA, AOT/XLA caching, multi-GPU SPMD, and A100 80GB benchmarks
 - [FAQ](faq.md) — Model selection, white walls, GPS priors, fixing intrinsics, VRAM control, and `HF_TOKEN`
 - [Bibliography](bibliography.md) — BibTeX citations for COLMAP, GLOMAP, solvers, frontends, and meshing
 

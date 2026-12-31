@@ -107,7 +107,7 @@ pallax model orient --input ws/sparse_merged --output ws/sparse_aligned
 
 ### 11. 为什么首次运行较慢？没有 GPU 能跑吗？
 
-首次运行会编译 XLA / Mosaic CUDA 核并落盘到 `PALLAX_XLA_CACHE_DIR`（默认 `~/.cache/pallax_xla`），后续新进程会直接复用缓存（T4 实测：冷启动 `198 s` → 热盘 `44 s` → 稳态 `12.8 s`）。也可以用 `pallax export-aot` 预编译 `.jaxaot` 缓存包。没有 CUDA GPU 时，`pallax` 也能在 CPU 上正常运行单测、CLI 校验和模型后处理工具，只是吞吐低于 GPU。
+首次运行会编译 XLA / Mosaic GPU（或 CuTe DSL）核函数并落盘到 `PALLAX_XLA_CACHE_DIR`（默认 `~/.cache/pallax_xla`），后续新进程会直接复用缓存（A100 80GB 实测：冷启动 `67.8 s` → 热盘 `13.0–15.4 s` → 稳态 `0.83–0.91 s`）。也可以用 `pallax export-aot` 预编译 `.jaxaot` 缓存包。没有 CUDA GPU 时，`pallax` 也能在 CPU 上正常运行单测、CLI 校验和模型后处理工具，只是吞吐低于 GPU。
 
 ---
 

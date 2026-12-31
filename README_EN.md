@@ -139,16 +139,33 @@ For COLMAP workspace / `database.db` interoperability, call `pallax.run_colmap_p
 
 ---
 
-## Verified Tesla T4 Benchmarks
+## Verified NVIDIA A100 80GB Benchmarks
 
-Measured back-to-back in isolated subprocesses on the same **NVIDIA Tesla T4 (`15 GiB`, CUDA 13 + Pallas Mosaic GPU)** against official **COLMAP 4.2.1 CUDA (`pycolmap-cuda12`)** and **ETH3D FARO laser-scanner ground truth** (see [`benchmarks/`](benchmarks/README.md)).
+End-to-end throughput benchmarks below were measured back-to-back in isolated subprocesses on the same idle **NVIDIA A100 80GB PCIe (`sm_80`, CUDA 13.5, `jax[cuda13]==0.12.2`, `nvidia-cutlass-dsl==4.9.1`)** head-to-head against official **COLMAP 4.2.1 CUDA (`pycolmap-cuda12==4.2.1`, CUDA enabled for SIFT, matching, and PatchMatch MVS)** (see [`benchmarks/`](benchmarks/README.md) and per-kernel microbenchmarks in [Performance & Benchmarks](docs/en/performance.md)).
 
-### 1. Multi-Dataset Accuracy & Speed ([`benchmarks/benchmark_accuracy_multi_dataset.py`](benchmarks/benchmark_accuracy_multi_dataset.py))
+### 1. End-to-End Per-Stage Throughput (Sceaux Castle, A100 80GB, [`benchmarks/benchmark_vs_colmap.py`](benchmarks/benchmark_vs_colmap.py))
+
+| Pipeline Stage | Pallax Warm Disk (Mosaic Inc / Glob) | Pallax Steady Mosaic (Inc / Glob+Both) | Pallax Steady CuTe (Inc / Glob+Both) | Official COLMAP 4.2.1 CUDA (A100, 3-run med) | A100 Steady vs COLMAP |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **Feature Extraction (SIFT)** | 3.29 s / 3.26 s | **0.104 s** / 0.107 s | **0.104 s** / 0.105 s *(best `0.098 s`)* | 1.068 s *(CUDA)* | **10.3× faster** |
+| **Matching + Verification (QR/Jacobi)** | 5.09 s / 4.99 s | 0.096 s / 0.100 s | **0.093 s** / 0.098 s *(best `0.091 s`)* | 0.155 s *(CUDA)* | **1.67× faster** |
+| **Incremental SfM (incl. BA)** | 3.82 s / — | 0.392 s *(best `0.382 s`)* / — | **0.382 s** *(best `0.376 s`)* / — | 4.533 s *(Ceres C++)* | **11.9× faster** |
+| **Global SfM (GLOMAP)** | — / 1.45 s | — / 0.215 s *(best `0.211 s`)* | — / **0.210 s** *(best `0.208 s`)* | 3.500 s *(GLOMAP C++)* | **16.7× faster** |
+| **Image Undistortion (RGB cache + async I/O)** | 0.34 s / 0.29 s | **0.025 s** / **0.025 s** | **0.025 s** / 0.029 s | 0.770 s | **30.8× faster** |
+| **PatchMatch MVS (8×16 2D CTA 64b Quad)** | 1.76 s / 1.72 s | 0.150 s / **0.146 s** *(best `0.143 s`)* | **0.146 s** / 0.147 s *(best `0.143 s`)* | 11.769 s *(CUDA)* | **80.6× faster** |
+| **Stereo Fusion (zero-copy GPU-resident)** | 0.51 s / 0.51 s | 0.026 s / **0.025 s** | 0.026 s / 0.026 s | 0.490 s | **19.6× faster** |
+| **Poisson Meshing (`3D cuFFT`)** | 0.53 s / 0.58 s (+`0.22 s` Del) | **0.031 s** / 0.034 s (+`0.164 s` Del) | 0.032 s / 0.034 s (+`0.164 s` Del) | 6.871 s *(optimal `num_threads=8`)*† | **222× faster** *(`1,650×` vs default)* |
+| **Total End-to-End (Inc + Dense + Poisson)** | **15.35 s** *(cold `67.80 s`)* | **0.907 s** *(best `0.871 s`)* | **0.853 s** *(best `0.837 s`)* | **25.66 s** *(excl. mesh `18.79 s`)*† | **30.1× faster** *(warm disk `1.67×`)* |
+| **Total End-to-End (Global + Dense + Both)** | **13.02 s** *(Poisson + Del)* | **0.828 s** *(best `0.821 s`)* | **0.870 s** *(best `0.828 s`)* | **24.62 s** *(Poisson only, no Del)*† | **29.7× faster** *(warm disk `1.89×`)* |
+
+> **† Fairness note**: On this 64-core server, Official COLMAP's default `PoissonMeshingOptions(num_threads=-1)` regresses to `51.16 s` (`70.17 s` Inc / `69.12 s` Global total) due to OpenMP thread oversubscription. Above we report COLMAP's swept optimal `num_threads=8` (`6.871 s`) as a fair baseline (against default `num_threads=-1`, steady-state Pallax is **82.3× faster** and warm-disk is **4.57×–5.31× faster**; excluding meshing completely, steady-state Pallax is still **22×–27× faster**).
+
+### 2. Multi-Dataset Quantitative Accuracy ([`benchmarks/benchmark_accuracy_multi_dataset.py`](benchmarks/benchmark_accuracy_multi_dataset.py))
 
 | Dataset | Mode | Registered | 3D Points | Obs Reproj | GT ATE RMSE (Med) / vs COLMAP | GT Rot Med (Max) / vs COLMAP | Notes |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | --- |
-| **Sceaux Castle** *(11 imgs, Dense)* | `Pallax` Inc / Glob | **11/11** / **11/11** | 5,531 / 5,230 | **0.628** / **0.622 px** | `0.147%R` / `0.172%R` vs COLMAP | `0.122°` / `0.102°` vs COLMAP | Dense MVS: **55,109 vs 49,971** (`1.10×`), **F1@2% = 94.2%** |
-| | Official COLMAP Inc / Glob | 11/11 / 11/11 | 4,034 / 3,948 | 0.750 / 0.759 px | — | — | |
+| **Sceaux Castle** *(11 imgs, A100 Dense)* | `Pallax` Inc / Glob | **11/11** / **11/11** | **5,503** / **5,371** | **0.549** / **0.548 px** | `0.17%R` / `0.18%R` vs COLMAP | `0.131°` (`0.29°`) / `0.124°` (`0.28°`) | Dense MVS: **53,663 vs 50,350** (`1.07×`), **F1@2% = 95.6%–95.7%** (Mosaic & CuTe match) |
+| | Official COLMAP Inc / Glob | 11/11 / 11/11 | 4,037 / 3,955 | 0.741 / 0.764 px | — | — | |
 | **ETH3D `pipes`** *(14 imgs, Laser GT)* | `Pallax` Inc / Glob | **14/14** / **14/14** | 3,358 / 3,191 | **0.745** / **0.754 px** | **7.41 mm** (5.47) / **7.52 mm** (5.40) | **0.284°** (0.36°) / **0.287°** (0.37°) | Registers all 14 views (COLMAP Inc: 11/14); Glob beats COLMAP Glob (`7.94 mm`); Dense **F1@5cm = 78.0%** |
 | | Official COLMAP Inc / Glob | 11/14 / 14/14 | 1,106 / 1,144 | 0.790 / 0.848 px | 6.10 mm (3.79) / 7.94 mm (6.34) | 0.196° (0.23°) / 0.301° (0.36°) | |
 | **ETH3D `terrace`** *(23 imgs, 4 res, Laser GT)* | `Pallax` Inc / Glob | **23/23** / **23/23** | 11,095 / 10,859 | **0.832** / **0.851 px** | **13.45 mm** (7.22) / **11.70 mm** (8.48) | **0.294°** (0.38°) / **0.316°** (0.44°) | Multi-cam Kruppa self-cal beats both Official Inc & Glob; Dense **F1@2% = 74.3%** |
@@ -157,22 +174,10 @@ Measured back-to-back in isolated subprocesses on the same **NVIDIA Tesla T4 (`1
 | | Official COLMAP Inc / Glob | 21/26 / 26/26 | 1,290 / 1,581 | 1.120 / 1.092 px | 11.34 mm (6.19) / 437.58 mm (220.5) | 0.523° (0.75°) / 6.966° (82.5°) | |
 | **ETH3D `courtyard`** *(38 imgs, planar plaza, Laser GT)* | `Pallax` Inc / Glob | **38/38** / **38/38** | 18,509 / 16,008 | **0.654** / **0.635 px** | **58.28 mm** (34.8) / **239.68 mm** (169.5) | **0.165°** (0.73°) / **0.227°** (2.19°) | Planar-camera focal propagation calibrates **38/38** cameras, **20×–83×** more accurate than Official COLMAP |
 | | Official COLMAP Inc / Glob | 30/38 / 38/38 | 6,742 / 8,425 | 0.834 / 1.475 px | 4,838.85 mm / 4,686.78 mm | 33.815° / 174.523° | |
-| **South-Building** *(128 imgs, 8,124 pairs)* | `Pallax` Inc / Glob | **128/128** / **128/128** | 47,773 / 46,024 | **0.554** / **0.539 px** | `0.210%R` / **`0.072%R`** vs COLMAP Inc | `0.177°` / **`0.051°`** vs COLMAP Inc | SIFT **2.0×**, Match+Verify **2.8×**, Inc **1.7×**, Global **6.7×** (**`20.2 s`** vs `134.9 s`) |
+| **South-Building** *(128 imgs, 8,124 pairs)* | `Pallax` Inc / Glob | **128/128** / **128/128** | 47,773 / 46,024 | **0.554** / **0.539 px** | `0.210%R` / **`0.072%R`** vs COLMAP Inc | `0.177°` / **`0.051°`** vs COLMAP Inc | Stable Global convergence without divergence; **33%** lower reprojection error |
 | | Official COLMAP Inc / Glob | 128/128 / 128/128 | 39,039 / 37,833 | 0.805 / 0.821 px | — / `89.6%R` (diverged) | — / `56.6°` (diverged) | |
 
-### 2. Steady-State Per-Stage Throughput (Sceaux Castle, [`benchmarks/benchmark_vs_colmap.py`](benchmarks/benchmark_vs_colmap.py))
-
-| Pipeline Stage | T4 Warm Disk (Inc) | T4 Steady-State (Inc) | T4 Steady-State (GLOMAP) | A100 80GB Steady (Inc / GLOMAP) | Official COLMAP 4.2.1 CUDA (T4) | Best T4 Steady vs COLMAP |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Feature Extraction (SIFT + Mosaic GPU)** | 9.07 s | 0.70 s | **0.65 s** | **0.109 s** / **0.107 s** | 4.78 s (CUDA) | **7.3× faster** |
-| **Matching + Verification (QR/Jacobi)** | 8.16 s | **0.20 s** | 0.21 s | **0.116 s** / **0.105 s** *(best `0.098 s`)* | 1.36 s (CUDA) | **6.9× faster** |
-| **Incremental SfM (incl. BA)** | 7.29 s | **0.77 s** | — | **0.386 s** *(best `0.375 s`)* / — | 7.33 s (Ceres C++) | **9.6× faster** |
-| **Global SfM (GLOMAP)** | — | — | **0.44 s** *(med 0.53 s)* | — / **0.249 s** *(best `0.234 s`)* | 5.20 s (GLOMAP C++) | **11.8× faster** |
-| **Image Undistortion (RGB cache + async I/O)** | 0.46 s | **0.034 s** | **0.034 s** | **0.024 s** / **0.024–0.032 s** | 8.41 s | **247× faster** |
-| **PatchMatch MVS (8×16 2D CTA 64b Quad)** | 5.47 s | **0.81 s** *(kernel 0.43 s)* | 0.87 s | **0.146 s** / **0.149 s** *(best `0.142 s`)* | 11.89 s (CUDA) | **14.8× faster** |
-| **Stereo Fusion (zero-copy GPU-resident)** | 0.91 s | **0.064 s** | 0.066 s | **0.026 s** / **0.025 s** | 1.23 s | **19.2× faster** |
-| **Poisson Meshing (`3D cuFFT`)** | 1.61 s | **0.10 s** | 0.13 s (+`0.36 s` Delaunay) | **0.032 s** / 0.033 s (+`0.158 s` Del) | 16.14 s (PoissonRecon) | **158× faster** |
-| **Total End-to-End (SfM + Dense + Mesh)** | **32.98 s** *(Glob `28.30 s`)* | **2.83 s** *(best `2.74 s`)* | **2.88 s** *(4-run med `3.18 s`)* | **0.875 s** *(best `0.849 s`)* / **0.871 s** *(best `0.827 s`)* | **51.13 s** | **18.1× faster** *(A100 `0.83–0.88 s`)* |
+> *Note: ETH3D FARO laser-scanner GT and South-Building accuracy audits in Table 2 compare matched configurations against Official COLMAP 4.2.1 (hardware-independent geometric accuracy, previously validated on Tesla T4).*
 
 ### Dense PatchMatch MVS Depth Previews
 

@@ -2,7 +2,7 @@
 
 # Pallax 完整文档
 
-**Pallax**（包名 `pallax`）是基于 **JAX、Flax NNX 与 NVIDIA CUDA** 原生实现的高性能三维重建引擎——提供零 SQLite/INI 依赖的纯函数式内存 API、Schema 驱动 CLI、**Pallas Mosaic GPU** 自定义 CUDA 核函数、融合注意力（SDPA）、论文级 **GLOMAP Global SfM** 与零 PyTorch/ONNX 依赖的深度学习特征前端（**DINOv2/DINOv3**、**SuperPoint + LightGlue**、**ALIKED + LightGlue**、**SIFT + LightGlue** 与 **RoMa v2**），并保持与官方 **COLMAP 4.2.1** SQLite `database.db` 和二进制/文本稀疏模型的 100% 互通。
+**Pallax**（包名 `pallax`）是基于 **JAX、Flax NNX 与 NVIDIA CUDA** 原生实现的高性能三维重建引擎——提供零 SQLite/INI 依赖的纯函数式内存 API、Schema 驱动 CLI、**Pallas Mosaic GPU / NVIDIA CuTe DSL** 自定义 CUDA 核函数、融合注意力（SDPA）、论文级 **GLOMAP Global SfM** 与零 PyTorch/ONNX 依赖的深度学习特征前端（**DINOv2/DINOv3**、**SuperPoint + LightGlue**、**ALIKED + LightGlue**、**SIFT + LightGlue** 与 **RoMa v2**），并保持与官方 **COLMAP 4.2.1** SQLite `database.db` 和二进制/文本稀疏模型的 100% 互通。
 
 > **无桌面 GUI 说明**：`pallax` 专注 GPU 批处理、函数式科研与命令行自动化，不包含桌面端 GUI。所有产物（`database.db`、`sparse/0/{cameras,images,points3D}.{bin,txt}`、`fused.ply`、`meshed-*.ply`）均可直接用官方 **COLMAP GUI**、**CloudCompare**、**MeshLab** 或 **Blender** 打开查看。
 
@@ -17,7 +17,7 @@
 | **稠密重建（MVS）与网格化** | 12 模型 GPU 去畸变与极线校正、FP16 纹理多尺度 PatchMatch MVS、跨视角去重立体融合（`DiskLRUArrayCache`、前景掩码、3D 包围盒）、3D cuFFT Screened Poisson 与 Delaunay 网格 | [使用教程](tutorial.md) · [性能与基准](performance.md) |
 | **相机模型与多目 Rig** | 官方全部 12 种相机模型（ID `0`–`11`，含 `RAD_TAN_THIN_PRISM_FISHEYE`）、统一 17 槽无分支 JAX 投影、多目 Rig 外参配置与联合 BA、GLOMAP 原生零重叠多目联合建模 | [相机模型](cameras.md) · [多目 Rig 支持](rigs.md) |
 | **COLMAP 4.2.1 互通与 CLI** | 11 表 SQLite `database.db`、BIN/TXT 稀疏模型、历史格式导出（`NVM`、`BUNDLER`、`VRML`、`CAM`）、Schema 驱动 13 子命令 CLI（支持 JSON 配置、命名预设与点分路径覆盖） | [数据库格式](database.md) · [输出格式](format.md) · [CLI 参考](cli.md) |
-| **Python API 与 JAX 加速** | 纯内存函数式 API（`pallax.api`）、冻结 `ConfigBase`、`PipelineConfig.from_preset`、注册 JAX PyTrees、Pallas Mosaic GPU 核（`sm_75`–`sm_120`）、`jax.export` AOT 缓存与多卡 `jax.sharding` SPMD | [Python API](python_api.md) · [性能与基准](performance.md) |
+| **Python API 与 JAX 加速** | 纯内存函数式 API（`pallax.api`）、冻结 `ConfigBase`、`PipelineConfig.from_preset`、注册 JAX PyTrees、Pallas Mosaic GPU（`sm_75`–`sm_120`）与 NVIDIA CuTe DSL（`sm_80+`）核、`jax.export` AOT 缓存与多卡 `jax.sharding` SPMD | [Python API](python_api.md) · [性能与基准](performance.md) |
 
 ---
 
@@ -62,7 +62,7 @@
 - [Python API](python_api.md) — `pallax.api` 纯函数式接口、冻结配置类、Flax NNX 模块、PyTree 状态与 `ColmapDatabase`
 
 ### 调优、排错与参考文献
-- [性能与基准测试](performance.md) — Mosaic GPU、融合注意力、批处理、AOT/XLA 缓存、多卡与 Tesla T4 实测对比
+- [性能与基准测试](performance.md) — Mosaic GPU / CuTe DSL、融合注意力、批处理、AOT/XLA 缓存、多卡与 A100 80GB 实测对比
 - [常见问题（FAQ）](faq.md) — 白墙弱纹理、GPS 地理配准、内参固定、显存控制、稠密点云去重与 `HF_TOKEN` 排错
 - [参考文献](bibliography.md) — COLMAP、GLOMAP 及各特征/匹配/网格算法 BibTeX 引用
 

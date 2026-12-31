@@ -113,7 +113,7 @@ def _worker_jax_run(mode: str, img_dir: Path, ws_dir: Path, out_json: Path) -> N
         )
 
 
-def _run_pycolmap_benchmark(img_dir: Path, ws_dir: Path) -> dict:
+def _run_pycolmap_benchmark(img_dir: Path, ws_dir: Path, poisson_threads: int | None = None) -> dict:
     """Run Official COLMAP 4.2.1 (pycolmap-cuda12) with matching configuration."""
     import pycolmap
 
@@ -276,11 +276,18 @@ def _run_pycolmap_benchmark(img_dir: Path, ws_dir: Path) -> dict:
     meta["dense_num_points"] = n_fused
 
     # 7. Poisson Meshing
+    # Cap OpenMP threads to <=8 by default (unless explicitly overridden) to avoid
+    # severe OpenMP thread contention in COLMAP's PoissonRecon on high-core-count
+    # servers (e.g., 64-core A100 hosts where num_threads=-1 regresses from ~6.9s to ~51s).
     mesh_ply = dense_dir / "meshed-poisson.ply"
     t0 = time.perf_counter()
     try:
-        pycolmap.poisson_meshing(input_path=str(fused_ply), output_path=str(mesh_ply))
+        poisson_opts = pycolmap.PoissonMeshingOptions()
+        if poisson_threads is not None:
+            poisson_opts.num_threads = int(poisson_threads)
+        pycolmap.poisson_meshing(input_path=str(fused_ply), output_path=str(mesh_ply), options=poisson_opts)
         timings["poisson_meshing"] = round(time.perf_counter() - t0, 3)
+        meta["poisson_num_threads"] = int(poisson_opts.num_threads)
     except Exception as exc:
         timings["poisson_meshing"] = -1.0
         meta["poisson_error"] = str(exc)
@@ -306,6 +313,18 @@ def main():
     parser.add_argument("--ws-dir", type=Path, default=Path("outputs/bench_vs_colmap"))
     parser.add_argument("--out-json", type=Path, default=None)
     parser.add_argument("--skip-jax", action="store_true", help="Reuse existing jax_cold.json & jax_warm.json")
+    parser.add_argument(
+        "--backend",
+        choices=["auto", "mosaic", "cute", "xla"],
+        default=None,
+        help="Optional PALLAX_KERNEL_BACKEND override for Pallax worker subprocesses",
+    )
+    parser.add_argument(
+        "--poisson-threads",
+        type=int,
+        default=min(os.cpu_count() or 8, 8),
+        help="OpenMP threads for COLMAP PoissonMeshingOptions (default: min(cpu_count, 8); pass -1 for COLMAP raw default)",
+    )
     args = parser.parse_args()
 
     if args.worker is not None:
@@ -329,6 +348,8 @@ def main():
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
     env["PALLAX_XLA_CACHE_DIR"] = str(cache_dir)
+    if args.backend is not None:
+        env["PALLAX_KERNEL_BACKEND"] = args.backend
 
     cold_json = root / "jax_cold.json"
     warm_json = root / "jax_warm.json"
@@ -371,7 +392,7 @@ def main():
         )
 
     print("\n================ [3/3] Official COLMAP 4.2.1 CUDA (pycolmap) ================", flush=True)
-    colmap_report = _run_pycolmap_benchmark(img_dir, root / "pycolmap_ws")
+    colmap_report = _run_pycolmap_benchmark(img_dir, root / "pycolmap_ws", poisson_threads=args.poisson_threads)
 
     # Sim(3) pose parity audit between Pallax and Official COLMAP binary models!
     from pallax.io.colmap import read_reconstruction

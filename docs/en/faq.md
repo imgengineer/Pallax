@@ -107,7 +107,7 @@ Cross-view deduplication (`fusion.deduplicate=True`) and triangulation-angle fil
 
 ### 11. Why is the first run slower, and can `pallax` run on CPU?
 
-The first run compiles XLA and Mosaic GPU kernels and saves them under `PALLAX_XLA_CACHE_DIR` (default `~/.cache/pallax_xla`). Subsequent processes load from disk (Tesla T4: `198 s` cold → `44 s` warm disk → `12.8 s` steady state). You can also precompile a `.jaxaot` bundle via `pallax export-aot`. Without a GPU, `pallax` falls back cleanly to XLA CPU for tests, CLI validation, and model utilities.
+The first run compiles XLA and Mosaic GPU (or CuTe DSL) kernels and saves them under `PALLAX_XLA_CACHE_DIR` (default `~/.cache/pallax_xla`). Subsequent processes load from disk (NVIDIA A100 80GB: `67.8 s` cold → `13.0–15.4 s` warm disk → `0.83–0.91 s` steady state). You can also precompile a `.jaxaot` bundle via `pallax export-aot`. Without a GPU, `pallax` falls back cleanly to XLA CPU for tests, CLI validation, and model utilities.
 
 ---
 
