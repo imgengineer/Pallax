@@ -2,13 +2,14 @@
 
 # Pallax
 
-**High-performance 3D reconstruction engine in JAX, Flax NNX, and Pallas Mosaic GPU (Neural & SIFT Features, Incremental / Global / Hierarchical SfM, Bundle Adjustment, PatchMatch MVS, and Surface Meshing).**
+**High-performance 3D reconstruction engine in JAX, Flax NNX, and dual custom GPU kernel backends — Pallas Mosaic GPU & NVIDIA CuTe DSL (Neural & SIFT Features, Incremental / Global / Hierarchical SfM, Bundle Adjustment, PatchMatch MVS, and Surface Meshing).**
 
 <p>
   <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2E5A84?style=flat-square&labelColor=0F172A">
   <img alt="JAX" src="https://img.shields.io/badge/JAX-0.11%2B-334155?style=flat-square&labelColor=0F172A">
   <img alt="Flax NNX" src="https://img.shields.io/badge/Flax-NNX-2E5A84?style=flat-square&labelColor=0F172A">
   <img alt="Pallas Mosaic GPU" src="https://img.shields.io/badge/Pallas-Mosaic%20GPU-334155?style=flat-square&labelColor=0F172A">
+  <img alt="NVIDIA CuTe DSL" src="https://img.shields.io/badge/NVIDIA-CuTe%20DSL-2E5A84?style=flat-square&labelColor=0F172A">
   <a href="https://github.com/imgengineer/Pallax/actions/workflows/tests.yml"><img alt="CI" src="https://github.com/imgengineer/Pallax/actions/workflows/tests.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square&labelColor=0F172A"></a>
 </p>
@@ -25,7 +26,7 @@
 - **Classical & Neural Vision Frontends (Flax NNX)**: Pure GPU SIFT / RootSIFT / DSP-SIFT / white-wall spatial-grid preset alongside pretrained **ALIKED**, **SuperPoint**, **LightGlue**, **DINOv2 / DINOv3**, and dense **RoMa v2** directly in Flax NNX.
 - **Complete Geometry & Multi-Path SfM**: All **12 COLMAP camera models (IDs 0–11)**, exact GPU 5-pt Nistér `E` / 7-pt `F` / 4-pt `H` / 3-pt Lambda-Twist `P3P`, multi-camera smooth Kruppa self-calibration and planar focal propagation, **Incremental SfM**, paper-exact **GLOMAP Global SfM** (Pan et al., ECCV 2024), **Spectral-Cut Hierarchical SfM**, multi-camera **Rig** support, and **Ceres / CASPAR** GPU sparse Schur & matrix-free JVP/VJP Bundle Adjustment.
 - **Dense MVS & Surface Meshing**: All-12-model GPU undistortion and epipolar rectification, FP16-texture coarse-to-fine PatchMatch MVS, cross-view deduplicated stereo fusion (`DiskLRUArrayCache` streaming, foreground masks, 3D bounding box), **JAX 3D cuFFT Screened Poisson**, and **3D Delaunay** meshing.
-- **Pallas Mosaic GPU, AOT & Multi-GPU**: Custom `plgpu.kernel` CUDA kernels (`sm_75` through Hopper/Blackwell `sm_90a`/`sm_100a`/`sm_120`), `jax.export` `.jaxaot` AOT precompilation, 4× shape bucketing, and `jax.sharding` multi-GPU SPMD dispatch.
+- **Dual Custom GPU Kernel Backends (Pallas Mosaic GPU + NVIDIA CuTe DSL) & Multi-GPU**: Custom `plgpu.kernel` (`sm_75`–`sm_120`) and full 18-kernel **NVIDIA CuTe DSL** (`cutlass.cute` + `cutlass.jax.cutlass_call`, `sm_80+`) backends switchable at runtime via `PALLAX_KERNEL_BACKEND=cute` or `with pallax.kernel_backend("cute"):`, plus `jax.export` `.jaxaot` AOT precompilation, 4× shape bucketing, and `jax.sharding` multi-GPU SPMD dispatch.
 
 ---
 
@@ -40,14 +41,17 @@ cd Pallax
 # NVIDIA CUDA 13 (recommended)
 pip install -e ".[cuda13]"
 
-# NVIDIA CUDA 12
+# NVIDIA CUDA 13 + optional NVIDIA CuTe DSL backend (Ampere sm_80+)
+pip install -e ".[cuda13,cute-cu13]"
+
+# NVIDIA CUDA 12 (add cute-cu12 for CuTe DSL)
 pip install -e ".[cuda12]"
 
 # CPU-only (development, unit tests, and sparse model tools)
 pip install -e ".[dev]"
 ```
 
-See the [Installation Guide](docs/en/install.md) for environment variables (`PALLAX_XLA_CACHE_DIR`, `PALLAX_AOT_CACHE_DIR`, `PALLAX_CACHE_DIR`, `HF_TOKEN`) and `uv` workflows.
+See the [Installation Guide](docs/en/install.md) for environment variables (`PALLAX_KERNEL_BACKEND`, `PALLAX_XLA_CACHE_DIR`, `PALLAX_AOT_CACHE_DIR`, `PALLAX_CACHE_DIR`, `HF_TOKEN`) and `uv` workflows.
 
 ---
 
@@ -130,7 +134,7 @@ For COLMAP workspace / `database.db` interoperability, call `pallax.run_colmap_p
 | **Incremental, Global & Hierarchical SfM / Rigs** | [`pallax/solvers/sfm/`](pallax/solvers/sfm/), [`pallax/solvers/global_sfm/`](pallax/solvers/global_sfm/), [`pallax/solvers/hierarchical.py`](pallax/solvers/hierarchical.py), [`pallax/solvers/rig.py`](pallax/solvers/rig.py) | Multi-model incremental SfM, GPS/ENU metric pose priors, spectral-cut hierarchical SfM, paper-exact **GLOMAP Global SfM** (MST + smooth L1 / Geman–McClure rotation averaging + joint camera/point positioning + zero-overlap multi-camera rigs) |
 | **Bundle Adjustment (`ceres` & `caspar`)** | [`pallax/solvers/bundle_adjustment/`](pallax/solvers/bundle_adjustment/) | Sparse block Schur-Complement LM across all 12 camera models (Cholesky / Block-Jacobi PCG / matrix-free `jax.jvp`/`jax.vjp` Schur-PCG), COLMAP 4.2 `caspar` GPU PCG backend, pose-prior BA, and rig BA |
 | **Undistortion, PatchMatch MVS & Meshing** | [`pallax/geometry/undistort.py`](pallax/geometry/undistort.py), [`pallax/dense/mvs/`](pallax/dense/mvs/), [`pallax/dense/fusion.py`](pallax/dense/fusion.py), [`pallax/dense/meshing.py`](pallax/dense/meshing.py) | All-12-model GPU undistortion & epipolar rectification; FP16-texture coarse-to-fine PatchMatch MVS; cross-view deduplicated stereo fusion (`DiskLRUArrayCache`, masks, 3D bounding box); JAX 3D cuFFT Screened Poisson & 3D Delaunay meshing |
-| **Pallas Mosaic GPU, AOT & Multi-GPU** | [`pallax/kernels/`](pallax/kernels/) | Custom `plgpu.kernel` CUDA kernels (`sm_75`–`sm_120`), `jax.export` `.jaxaot` AOT precompilation, 4× shape bucketing, and `jax.sharding` multi-GPU SPMD |
+| **Mosaic GPU / CuTe DSL, AOT & Multi-GPU** | [`pallax/kernels/`](pallax/kernels/) | Dual custom GPU backends: `plgpu.kernel` (`sm_75`–`sm_120`) and **NVIDIA CuTe DSL** (`pallax/kernels/cute/`, `sm_80+`, switchable via `PALLAX_KERNEL_BACKEND=cute`); `jax.export` `.jaxaot` AOT precompilation, 4× shape bucketing, and `jax.sharding` multi-GPU SPMD |
 | **COLMAP 4.2.1 Interop & DataLoader** | [`pallax/io/`](pallax/io/), [`pallax/data/`](pallax/data/) | 11-table SQLite `database.db`, BIN/TXT sparse models, `PLY`/`NVM`/`BUNDLER`/`VRML`/`CAM` exporters, synthetic dataset generator, EXIF/GPS parser, and Google Grain + OpenCV prefetched image decoding |
 
 ---

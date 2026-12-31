@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 
 import pallax.kernels.mosaic as _mk
+from pallax.kernels.backend import resolve_kernel_backend
 from .runtime import _is_ad_tracing, _sm75_clip, pl, plgpu
 
 
@@ -421,8 +422,25 @@ def mosaic_caspar_tiled_bc_linearize(
     M = int(X_m.shape[0])
     assert M == T * 128, f"Expected M == T * 128, got M={M}, T={T}"
 
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.caspar import cute_caspar_tiled_bc_linearize
+
+        return cute_caspar_tiled_bc_linearize(
+            Rs,
+            ts,
+            cam_bc,
+            X_m,
+            r_m,
+            w_m,
+            tile_img,
+            tile_cam,
+            compute_intr_cache=compute_intr_cache,
+        )
+
     use_mosaic = (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(Rs, ts, cam_bc, X_m, r_m, w_m)
         and Rs.dtype == jnp.float32
         and ts.dtype == jnp.float32
@@ -574,8 +592,15 @@ def mosaic_caspar_tiled_schur_precond(
     eliminating the 6-pass probing loop and intermediate ``VJ_m``/``B_m``/``C_m`` tensors.
     """
     T = int(tile_img.shape[0])
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.caspar import cute_caspar_tiled_schur_precond
+
+        return cute_caspar_tiled_schur_precond(Rs, jxc_prot, w_m, V_inv_m, tile_img)
+
     use_mosaic = (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(Rs, jxc_prot, w_m, V_inv_m)
         and Rs.dtype == jnp.float32
         and jxc_prot.dtype == jnp.float32
@@ -650,8 +675,27 @@ def mosaic_caspar_tiled_schur_fwd(
         and tile_cam is not None
     )
     has_ext = (not has_bc) and (u_intr_ext is not None)
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.caspar import cute_caspar_tiled_schur_fwd
+
+        return cute_caspar_tiled_schur_fwd(
+            Rs,
+            x_pose,
+            jxc_prot,
+            w_m,
+            tile_img,
+            cam_bc=cam_bc,
+            du_cam_12=du_cam_12,
+            bc_ic=bc_ic,
+            tile_cam=tile_cam,
+            u_intr_ext=u_intr_ext,
+            soa_vp=soa_vp,
+        )
+
     use_mosaic = (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(Rs, x_pose, jxc_prot, w_m, cam_bc, du_cam_12, bc_ic, u_intr_ext)
         and Rs.dtype == jnp.float32
         and x_pose.dtype == jnp.float32
@@ -792,8 +836,27 @@ def mosaic_caspar_tiled_schur_bwd(
     T = int(tile_img.shape[0])
     M = int(w_m.shape[0])
     has_bc = cam_bc is not None and bc_ic is not None and tile_cam is not None
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.caspar import cute_caspar_tiled_schur_bwd
+
+        return cute_caspar_tiled_schur_bwd(
+            Rs,
+            jxc_prot,
+            w_m,
+            wu,
+            q_pt_m,
+            tile_img,
+            cam_bc=cam_bc,
+            bc_ic=bc_ic,
+            tile_cam=tile_cam,
+            return_diff=return_diff,
+            soa_q=soa_q,
+        )
+
     use_mosaic = (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(Rs, jxc_prot, w_m, wu, q_pt_m, cam_bc, bc_ic)
         and Rs.dtype == jnp.float32
         and jxc_prot.dtype == jnp.float32

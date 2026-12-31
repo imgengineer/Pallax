@@ -11,6 +11,7 @@
 | 优化技术 | 对应模块 | 收益说明 |
 | --- | --- | --- |
 | **Pallas Mosaic GPU 自定义核函数**（`plgpu.kernel`） | [`pallax/kernels/mosaic/`](../pallax/kernels/mosaic/) | 替代 Triton 的现代化 CUDA 核（兼容 `sm_75`–`sm_120`）：2D 可分离高斯模糊、4 行寄存器分块 3D DoG 极值、Sampson/H/PnP MSAC 评分、Split-Row Top-2 匹配核、CASPAR Schur 核，以及 **Lane 语义 + 内联 PTX 单核融合 PatchMatch MVS**（`mosaic_mvs_eval_cost_pair`） |
+| **NVIDIA CuTe DSL 核后端**（`cutlass.cute` + `cutlass.jax`） | [`pallax/kernels/cute/`](../pallax/kernels/cute/)、[`backend.py`](../pallax/kernels/backend.py) | 与 Mosaic GPU 对称的全 18 算子 **CuTe DSL** 后端（`sm_80+`，零改动通过 `PALLAX_KERNEL_BACKEND=cute` 或 `with pallax.kernel_backend("cute"):` 切换，完整支持 `jax.jit` / `jax.vmap` / CUDA Graph / AD 与 CPU 安全回退）：显式行主序零 Bank 冲突 SMEM、寄存器 Top-4 与 5 路解耦 MLP 64-bit Quad PatchMatch MVS、Warp 蝴蝶归约 Top-2 匹配与单栅栏 CASPAR 块归约 |
 | **编译期与运行时调优**（`pallax_jit`） | [`compilation.py`](../pallax/kernels/compilation.py)、[`runtime.py`](../pallax/kernels/runtime.py) | 在非 cuBLAS GPU 热路径禁用 XLA 自动调优（`xla_gpu_autotune_level=0`）并自动暂停冷追踪 GC（`paused_gc`），支持嵌套 `jit`/`vmap`/`grad` 自动剥离选项与固定内存分片（`pinned_host_sharding`） |
 | **融合 SDPA 注意力**（`jax.nn.dot_product_attention`） | [`runtime.py`](../pallax/kernels/runtime.py)、[`dino.py`](../pallax/nn/dino.py)、[`lightglue.py`](../pallax/nn/lightglue.py)、[`romav2/`](../pallax/nn/romav2/) | 原生 `(B, T, N, H)` 布局省去每层 4 次张量转置；Ampere+ 自动启用 cuDNN FlashAttention，T4/CPU 自动使用 XLA SDPA |
 | **神经前端真 Batch 化与向量化后处理** | [`superpoint.py`](../pallax/nn/superpoint.py)、[`aliked.py`](../pallax/nn/aliked.py)、[`lightglue.py`](../pallax/nn/lightglue.py)、[`romav2/`](../pallax/nn/romav2/)、[`pipeline.py`](../pallax/pipeline.py) | LightGlue `match_pairs_gpu(batch_size=8)`、`ALIKED`/`SuperPoint` 批处理、`RoMaV2JAX` 批量编解码与匹配、NumPy `lexsort` 分层采样与整数哈希快速轨迹合并 |
@@ -50,7 +51,48 @@
 
 ---
 
-## 实测基准 2：ETH3D `terrace` 白墙弱纹理场景（Tesla T4）
+## 实测基准 2：A100 80GB 双 GPU 核后端对比（Pallas Mosaic GPU vs NVIDIA CuTe DSL）
+
+环境：同一张 **NVIDIA A100 80GB PCIe**（`sm_80`，CUDA 13.5，`jax[cuda13]==0.12.2`，`nvidia-cutlass-dsl==4.9.1`），分别通过隔离进程设置 `PALLAX_KERNEL_BACKEND=mosaic` 与 `PALLAX_KERNEL_BACKEND=cute` 实测。
+
+### 1. Sceaux Castle 端到端 5 轮稳态对比（`Inc+Poisson` & `Global+Both`）
+
+| 流程 / 指标 | Pallas Mosaic GPU（中位 / 最快） | NVIDIA CuTe DSL（中位 / 最快） | 备注 / 精度一致性 |
+| --- | :---: | :---: | --- |
+| **Inc+Poisson 特征提取（SIFT）** | `0.113 s` / `0.109 s` | **`0.106 s` / `0.095 s`** | CuTe 快 **6%–13%** |
+| **Inc+Poisson 特征匹配** | `0.043 s` / `0.039 s` | **`0.036 s` / `0.031 s`** | CuTe 快 **16%–21%** |
+| **Inc+Poisson 几何验证** | `0.070 s` / `0.064 s` | `0.071 s` / **`0.063 s`** | 持平 |
+| **Inc+Poisson 增量式 SfM（含 BA）** | `0.427 s` / `0.413 s` | **`0.411 s` / `0.401 s`** | CuTe 快 **3%–4%** |
+| **Inc+Poisson PatchMatch MVS** | `0.155 s` / `0.149 s` | **`0.150 s` / `0.149 s`** | CuTe 快 **3%** |
+| **Inc+Poisson 端到端总耗时** | `0.931 s` / `0.912 s` | **`0.916 s` / `0.869 s`** | 均 `11/11` 注册，`5,503` 点，**`0.549 px`** 重投影，`53,773` 稠密点 |
+| **Global+Both 端到端总耗时** | `1.527 s` / `1.206 s` | **`1.004 s` / `0.908 s`** | 均 `11/11` 注册，`5,371` 点，**`0.548 px`** 重投影，`56,192` 稠密点 |
+
+### 2. 全 18 个 GPU 自定义核逐项微基准（A100 80GB，80 轮平均）
+
+| GPU 核函数 | 测试尺寸 | Mosaic GPU | CuTe DSL | 相对加速 |
+| --- | --- | :---: | :---: | :---: |
+| `sift_separable_blur_2d` | `900×1200` | `0.055 ms` | **`0.042 ms`** | **1.30×** |
+| `sift_dog_extrema_3d` | `5×900×1200` | `0.089 ms` | **`0.055 ms`** | **1.61×** |
+| `sift_orientation_hist_peaks` | `4096×81` | `0.093 ms` | `0.111 ms` | `0.83×` |
+| `sift_descriptor_hist_128` | `256×4096` | `0.049 ms` | **`0.046 ms`** | **1.06×** |
+| `sampson_msac_scores` | `1024×1024` | `0.050 ms` | `0.054 ms` | `0.92×` |
+| `homography_msac_scores` | `1024×1024` | `0.051 ms` | **`0.050 ms`** | **1.02×** |
+| `match_descriptors_top2`（FP32） | `4096×4096×128` | `0.362 ms` | `0.392 ms` | `0.92×` |
+| `match_descriptors_top2`（FP16 TC） | `4096×4096×128` | `0.274 ms` | **`0.161 ms`** | **1.70×** |
+| `pnp_msac_scores` | `1024×1024` | `0.051 ms` | `0.053 ms` | `0.97×` |
+| `local_correlation_nhwc`（RoMa v2） | `2×64×64×128, r=3` | `0.361 ms` | **`0.138 ms`** | **2.62×** |
+| `mvs_precompute_ref_bilateral` | `532×800, r=2` | `0.128 ms` | **`0.053 ms`** | **2.43×** |
+| `mvs_propagate_planes_8nb` | `2×532×400` | `0.134 ms` | **`0.042 ms`** | **3.18×** |
+| `mvs_eval_cost_pair`（photo） | `532×400, S=8, k=4` | `0.457 ms` | **`0.408 ms`** | **1.12×** |
+| `mvs_eval_cost_pair`（geom） | `532×400, S=8, k=4` | `0.444 ms` | `0.480 ms` | `0.93×` |
+| `caspar_tiled_bc_linearize` | `102.4k obs` | `0.078 ms` | **`0.068 ms`** | **1.16×** |
+| `caspar_tiled_schur_precond` | `102.4k obs` | `0.048 ms` | **`0.044 ms`** | **1.10×** |
+| `caspar_tiled_schur_fwd` | `102.4k obs` | `0.075 ms` | **`0.048 ms`** | **1.56×** |
+| `caspar_tiled_schur_bwd` | `102.4k obs` | `0.059 ms` | **`0.050 ms`** | **1.17×** |
+
+---
+
+## 实测基准 3：ETH3D `terrace` 白墙弱纹理场景（Tesla T4）
 
 | 方案 | 注册 | ATE | 旋转误差 | 总 3D 点 | 白墙 3D 点 | 白墙覆盖率 | 白墙重投影误差 | 验证对数 |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -67,6 +109,7 @@
 
 ## 调优建议
 
+- 在 Ampere `sm_80+` GPU 上安装 `.[cuda13,cute-cu13]` 后，可设置 `PALLAX_KERNEL_BACKEND=cute`（或 `with pallax.kernel_backend("cute"):`）启用 NVIDIA CuTe DSL 核后端，在 SIFT、FP16 匹配、RoMa 局部相关、PatchMatch MVS 与 CASPAR BA 上获得更低核延迟。
 - 在 15–16 GB 显存的 GPU（如 T4）上跑神经前端或稠密 MVS 时，设置 `XLA_PYTHON_CLIENT_PREALLOCATE=false`。
 - 在 Turing T4 上保持 `RoMaV2Config.use_fp16_tc=False`（24 层 DINOv3 ViT-L 实测 FP32 比 FP16-TC **快 1.65×**：`329.6 ms/pair` vs `543.6 ms/pair`）。
 - 固定复用 `PALLAX_XLA_CACHE_DIR` 持久化缓存目录，必要时配合 `pallax export-aot` 生成 `.jaxaot` 缓存包。

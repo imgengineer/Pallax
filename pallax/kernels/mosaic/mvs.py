@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 
 import pallax.kernels.mosaic as _mk
+from pallax.kernels.backend import resolve_kernel_backend
 from .runtime import _is_ad_tracing, _sm75_clip, _sm75_max, pl, plgpu
 
 def mosaic_mvs_precompute_ref_bilateral(
@@ -18,7 +19,7 @@ def mosaic_mvs_precompute_ref_bilateral(
     sigma_spatial: float,
     sigma_color: float,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    """Two-pass parity-split bilateral reference patch pre-whitening (Mosaic GPU + XLA fallback).
+    """Two-pass parity-split bilateral reference patch pre-whitening (Mosaic/CuTe/XLA).
 
     Args:
         ref_gray_c: ``float32[H, W]`` zero-centered reference grayscale image (``gray - 0.5``).
@@ -33,6 +34,14 @@ def mosaic_mvs_precompute_ref_bilateral(
           - ``w_rhat_rb``: ``float16[2, side, side, H, W_half]``
           - ``ref_ok_rb``: ``bool[2, H, W_half]``
     """
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.mvs import cute_mvs_precompute_ref_bilateral
+
+        return cute_mvs_precompute_ref_bilateral(
+            ref_gray_c, radius, step, sigma_spatial, sigma_color
+        )
+
     H, W = ref_gray_c.shape
     W_pad = W + (W % 2)
     W_half = W_pad // 2
@@ -43,7 +52,8 @@ def mosaic_mvs_precompute_ref_bilateral(
     inv_2sc2_arr = jnp.asarray(1.0 / (2.0 * sigma_color * sigma_color), dtype=jnp.float32)
 
     if (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(ref_gray_c)
         and ref_gray_c.dtype == jnp.float32
         and 1 <= r <= 5
@@ -231,8 +241,15 @@ def mosaic_mvs_propagate_planes_8nb(
     d_min_f = jnp.asarray(d_min, dtype=jnp.float32)
     d_max_f = jnp.asarray(d_max, dtype=jnp.float32)
 
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.mvs import cute_mvs_propagate_planes_8nb
+
+        return cute_mvs_propagate_planes_8nb(d_rb, n_rb, rays_rb, color, d_min, d_max)
+
     if (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(d_rb, n_rb, rays_rb, d_min, d_max)
         and d_rb.dtype == jnp.float32
         and n_rb.dtype == jnp.float32
@@ -1056,6 +1073,39 @@ def mosaic_mvs_eval_cost_pair(
     kernel with 32-bit packed SMEM bilateral weights and 64-bit ``ld.global.nc.v2.u32`` bilinear quad
     loads (when ``src_quads`` is provided and source views share resolution).
     """
+    backend = resolve_kernel_backend()
+    if backend == "xla":
+        return None
+    if backend == "cute":
+        from pallax.kernels.cute.mvs import cute_mvs_eval_cost_pair
+
+        return cute_mvs_eval_cost_pair(
+            depth0,
+            normal0,
+            depth1,
+            normal1,
+            rays,
+            xs_act_i,
+            w_norm_c,
+            w_rhat_c,
+            ref_ok,
+            ref_K,
+            src_grays_c,
+            src_Ks,
+            R_rels,
+            t_rels,
+            src_depths,
+            radius=radius,
+            step=step,
+            top_k_views=top_k_views,
+            geom_weight=geom_weight,
+            geom_max_cost=geom_max_cost,
+            src_indices=src_indices,
+            src_hws=src_hws,
+            src_valid=src_valid,
+            src_quads=src_quads,
+        )
+
     from .runtime import (
         LANE_COMPILER_PARAMS,
         REF_RO,

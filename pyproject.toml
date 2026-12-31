@@ -60,6 +60,8 @@ Changelog = "https://github.com/imgengineer/Pallax/blob/main/CHANGELOG.md"
 dev = ["pytest>=8.0", "optax>=0.2.0", "ruff>=0.8"]
 cuda12 = ["jax[cuda12]>=0.11.0"]
 cuda13 = ["jax[cuda13]>=0.11.0"]
+cute-cu12 = ["nvidia-cutlass-dsl[cu12]>=4.3.0"]
+cute-cu13 = ["nvidia-cutlass-dsl[cu13]>=4.3.0"]
 
 [project.scripts]
 pallax = "pallax.cli:main"

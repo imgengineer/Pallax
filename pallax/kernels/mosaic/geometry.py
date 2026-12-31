@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 import pallax.kernels.mosaic as _mk
+from pallax.kernels.backend import resolve_kernel_backend
 from .blackwell import (
     _homography_cofactor_inv_3x3,
     _homography_msac_tile_accum,
@@ -76,8 +77,15 @@ def mosaic_sampson_msac_scores(
         jnp.zeros_like(Fs),
     )
 
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.geometry import cute_sampson_msac_scores
+
+        return cute_sampson_msac_scores(Fs, x1, x2, valid_mask, thresh_sq)
+
     if (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(Fs, x1, x2, thresh_sq)
         and Fs.dtype == jnp.float32
         and x1.dtype == jnp.float32
@@ -142,8 +150,8 @@ def mosaic_sampson_msac_scores(
     x2h = jnp.concatenate([x2, ones], axis=-1)
 
     def _score_one(F, ok_f):
-        Fx1 = x1h @ F.T
-        Ftx2 = x2h @ F
+        Fx1 = jnp.matmul(x1h, F.T, precision=jax.lax.Precision.HIGHEST)
+        Ftx2 = jnp.matmul(x2h, F, precision=jax.lax.Precision.HIGHEST)
         num = jnp.sum(x2h * Fx1, axis=-1)
         den = Fx1[:, 0] ** 2 + Fx1[:, 1] ** 2 + Ftx2[:, 0] ** 2 + Ftx2[:, 1] ** 2
         err_sq = (num * num) / jnp.maximum(den, jnp.asarray(1e-24, dtype=x1.dtype))
@@ -161,7 +169,7 @@ def mosaic_homography_msac_scores(
     valid_mask: jnp.ndarray,
     thresh_sq: jnp.ndarray | float,
 ) -> jnp.ndarray:
-    """Fused 2-hypothesis register-blocked Mosaic GPU Homography symmetric transfer MSAC kernel.
+    """Fused 2-hypothesis register-blocked Homography symmetric transfer MSAC kernel (Mosaic/CuTe/XLA).
 
     Computes exact 3x3 cofactor inversion ``H^{-1}`` in registers per hypothesis and
     accumulates bidirectional ``0.5 * (err_fwd + err_bwd)`` MSAC costs with zero
@@ -173,8 +181,15 @@ def mosaic_homography_msac_scores(
     mask_f = valid_mask.astype(x1.dtype)
     tsq_arr = jnp.asarray(thresh_sq, dtype=x1.dtype)
 
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.geometry import cute_homography_msac_scores
+
+        return cute_homography_msac_scores(Hs, x1, x2, valid_mask, thresh_sq)
+
     if (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(Hs, x1, x2, thresh_sq)
         and Hs.dtype == jnp.float32
         and x1.dtype == jnp.float32
@@ -240,14 +255,14 @@ def mosaic_homography_msac_scores(
     x2h = jnp.concatenate([x2, ones], axis=-1)
 
     def _score_h(Hm):
-        Hx1 = x1h @ Hm.T
+        Hx1 = jnp.matmul(x1h, Hm.T, precision=jax.lax.Precision.HIGHEST)
         Hx1_xy = Hx1[:, :2] / jnp.where(jnp.abs(Hx1[:, 2:3]) > 1e-9, Hx1[:, 2:3], 1e-9)
         err_fwd = jnp.sum((Hx1_xy - x2) ** 2, axis=-1)
         det = jnp.linalg.det(Hm)
         det_ok = jnp.isfinite(det) & (jnp.abs(det) > 1e-12)
         H_safe = jnp.where(det_ok, Hm, jnp.eye(3, dtype=Hm.dtype))
         H_inv = jnp.linalg.inv(H_safe)
-        Hix2 = x2h @ H_inv.T
+        Hix2 = jnp.matmul(x2h, H_inv.T, precision=jax.lax.Precision.HIGHEST)
         Hix2_xy = Hix2[:, :2] / jnp.where(jnp.abs(Hix2[:, 2:3]) > 1e-9, Hix2[:, 2:3], 1e-9)
         err_bwd = jnp.sum((Hix2_xy - x1) ** 2, axis=-1)
         err = jnp.where(det_ok, 0.5 * (err_fwd + err_bwd), 1e12)
@@ -407,8 +422,17 @@ def mosaic_match_descriptors_top2(
     B1, B2 = desc1.shape[0], desc2.shape[0]
     D = desc1.shape[1]
 
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.geometry import cute_match_descriptors_top2
+
+        return cute_match_descriptors_top2(
+            desc1, desc2, valid1, valid2, cross_check=cross_check, use_fp16_tc=use_fp16_tc
+        )
+
     if (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(desc1, desc2)
         and desc1.dtype in (jnp.float16, jnp.float32)
         and desc2.dtype in (jnp.float16, jnp.float32)
@@ -512,7 +536,7 @@ def mosaic_pnp_msac_scores(
     thresh_sq: jnp.ndarray | float,
     is_brown_conrady: bool = True,
 ) -> jnp.ndarray:
-    """Fused 2-pose register-blocked Mosaic GPU P3P PnP MSAC scoring kernel.
+    """Fused 2-pose register-blocked P3P PnP MSAC scoring kernel (Mosaic/CuTe/XLA).
 
     Evaluates Brown-Conrady projection (``SIMPLE_PINHOLE``, ``PINHOLE``, ``SIMPLE_RADIAL``,
     ``RADIAL``, ``OPENCV``, ``FULL_OPENCV``), positive depth cheirality, and truncated MSAC
@@ -526,8 +550,25 @@ def mosaic_pnp_msac_scores(
     tsq_arr = jnp.asarray(thresh_sq, dtype=pts3d.dtype)
     invalid_cost = jnp.sum(mask_f) * tsq_arr + 1.0
 
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.geometry import cute_pnp_msac_scores
+
+        return cute_pnp_msac_scores(
+            Rs,
+            ts,
+            valids,
+            pts3d,
+            pts2d_px,
+            valid_mask,
+            cam_unified,
+            thresh_sq,
+            is_brown_conrady=is_brown_conrady,
+        )
+
     if (
-        is_brown_conrady
+        backend == "mosaic"
+        and is_brown_conrady
         and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(Rs, ts, pts3d, pts2d_px, cam_unified, thresh_sq)
         and Rs.dtype == jnp.float32
@@ -620,12 +661,11 @@ def mosaic_pnp_msac_scores(
         )(Rs_p, ts_p, X, Y, Z, U2, V2, m_p, cam_12, tsq_1)[:orig_h]
         return jnp.where(valids, raw_costs, invalid_cost)
 
-    # Exact XLA fallback (all 11 COLMAP camera models, CPU, or float64)
+    # Exact XLA fallback (all 12 COLMAP camera models, CPU, or float64)
     from pallax.geometry.camera import project_cam_points
-    from pallax.geometry.se3 import se3_transform
 
     def _score_pose(R, t, ok):
-        pts_cam = se3_transform(R, t, pts3d)
+        pts_cam = jnp.matmul(pts3d, R.T, precision=jax.lax.Precision.HIGHEST) + t
         proj = project_cam_points(pts_cam, cam_unified)
         err_sq = jnp.sum((proj - pts2d_px) ** 2, axis=-1)
         err_sq = jnp.where((pts_cam[:, 2] > 1e-4) & jnp.isfinite(err_sq), err_sq, 1e12)
@@ -650,7 +690,7 @@ def mosaic_local_correlation_nhwc(
     nhwc: bool = True,
     use_mosaic_kernel: Optional[bool] = None,
 ) -> jnp.ndarray:
-    """Bilinear-linearity factorized local correlation for RoMa v2 (auto Mosaic GPU + XLA fallback).
+    """Bilinear-linearity factorized local correlation for RoMa v2 (Mosaic/CuTe/XLA).
 
     Because every offset ``(2*dx/W, 2*dy/H)`` shifts pixel coordinates by an exact integer
     ``(dx, dy)``, the bilinear weights ``(w00, w01, w10, w11)`` are invariant across all
@@ -664,6 +704,19 @@ def mosaic_local_correlation_nhwc(
 
     Returns ``(B, H, W, K)`` when ``nhwc=True`` or ``(B, K, H, W)`` when ``nhwc=False``.
     """
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.geometry import cute_local_correlation_nhwc
+
+        return cute_local_correlation_nhwc(
+            f0_bhwc,
+            f1_bhwc,
+            warp_bhw2,
+            local_radius,
+            nhwc=nhwc,
+            use_mosaic_kernel=use_mosaic_kernel,
+        )
+
     B, H, W, C = f0_bhwc.shape
     r = int(local_radius)
     side = 2 * r + 1
@@ -676,7 +729,8 @@ def mosaic_local_correlation_nhwc(
     warp_f = warp_bhw2.astype(jnp.float32)
 
     want_mosaic = (
-        ((B * H * W >= 16384) if use_mosaic_kernel is None else bool(use_mosaic_kernel))
+        backend == "mosaic"
+        and ((B * H * W >= 16384) if use_mosaic_kernel is None else bool(use_mosaic_kernel))
         and not _is_ad_tracing(f0_bhwc, f1_bhwc, warp_bhw2)
     )
     if (

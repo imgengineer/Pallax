@@ -1,4 +1,4 @@
-"""JAX/CUDA acceleration infrastructure: Mosaic GPU Pallas kernels, AOT cache, bucketing & SPMD."""
+"""JAX/CUDA acceleration infrastructure: Mosaic GPU & CuTe DSL kernels, AOT cache, bucketing & SPMD."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "NO_AUTOTUNING": ("pallax.kernels.compilation", "NO_AUTOTUNING"),
     "NO_AUTOTUNING_CONCURRENT": ("pallax.kernels.compilation", "NO_AUTOTUNING_CONCURRENT"),
     "activate_aot_bundle": ("pallax.kernels.aot_cache", "activate_aot_bundle"),
+    "available_kernel_backends": ("pallax.kernels.backend", "available_kernel_backends"),
     "batch_project_observations": ("pallax.kernels.runtime", "batch_project_observations"),
     "batch_project_observations_jax": ("pallax.kernels.runtime", "batch_project_observations_jax"),
     "bucket_size": ("pallax.kernels.buckets", "bucket_size"),
@@ -19,16 +20,41 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "compile_in_threads": ("pallax.kernels.compilation", "compile_in_threads"),
     "compile_mosaic_kernels_parallel": ("pallax.kernels.compilation", "compile_mosaic_kernels_parallel"),
     "configure_jax_runtime": ("pallax.kernels.runtime", "configure_jax_runtime"),
+    "cute_blur_1d_horizontal": ("pallax.kernels.cute", "cute_blur_1d_horizontal"),
+    "cute_blur_1d_horizontal_dynamic": ("pallax.kernels.cute", "cute_blur_1d_horizontal_dynamic"),
+    "cute_blur_1d_vertical": ("pallax.kernels.cute", "cute_blur_1d_vertical"),
+    "cute_blur_1d_vertical_dynamic": ("pallax.kernels.cute", "cute_blur_1d_vertical_dynamic"),
+    "cute_caspar_tiled_bc_linearize": ("pallax.kernels.cute", "cute_caspar_tiled_bc_linearize"),
+    "cute_caspar_tiled_schur_bwd": ("pallax.kernels.cute", "cute_caspar_tiled_schur_bwd"),
+    "cute_caspar_tiled_schur_fwd": ("pallax.kernels.cute", "cute_caspar_tiled_schur_fwd"),
+    "cute_caspar_tiled_schur_precond": ("pallax.kernels.cute", "cute_caspar_tiled_schur_precond"),
+    "cute_dog_extrema_3d": ("pallax.kernels.cute", "cute_dog_extrema_3d"),
+    "cute_homography_msac_scores": ("pallax.kernels.cute", "cute_homography_msac_scores"),
+    "cute_local_correlation_nhwc": ("pallax.kernels.cute", "cute_local_correlation_nhwc"),
+    "cute_match_descriptors_top2": ("pallax.kernels.cute", "cute_match_descriptors_top2"),
+    "cute_mvs_eval_cost_pair": ("pallax.kernels.cute", "cute_mvs_eval_cost_pair"),
+    "cute_mvs_precompute_ref_bilateral": ("pallax.kernels.cute", "cute_mvs_precompute_ref_bilateral"),
+    "cute_mvs_propagate_planes_8nb": ("pallax.kernels.cute", "cute_mvs_propagate_planes_8nb"),
+    "cute_pnp_msac_scores": ("pallax.kernels.cute", "cute_pnp_msac_scores"),
+    "cute_sampson_msac_scores": ("pallax.kernels.cute", "cute_sampson_msac_scores"),
+    "cute_separable_blur_2d": ("pallax.kernels.cute", "cute_separable_blur_2d"),
+    "cute_separable_blur_2d_dynamic": ("pallax.kernels.cute", "cute_separable_blur_2d_dynamic"),
+    "cute_sift_descriptor_hist_128": ("pallax.kernels.cute", "cute_sift_descriptor_hist_128"),
+    "cute_sift_orientation_hist_peaks": ("pallax.kernels.cute", "cute_sift_orientation_hist_peaks"),
     "export_pallax_aot_bundle": ("pallax.kernels.aot_cache", "export_pallax_aot_bundle"),
     "export_function_aot": ("pallax.kernels.aot_cache", "export_function_aot"),
     "fused_dot_product_attention": ("pallax.kernels.runtime", "fused_dot_product_attention"),
     "get_active_aot_kernel": ("pallax.kernels.aot_cache", "get_active_aot_kernel"),
+    "get_cute_dsl_version": ("pallax.kernels.cute", "get_cute_dsl_version"),
     "get_data_mesh": ("pallax.kernels.distributed", "get_data_mesh"),
+    "get_kernel_backend": ("pallax.kernels.backend", "get_kernel_backend"),
     "gpu_compiler_options": ("pallax.kernels.compilation", "gpu_compiler_options"),
     "has_cudnn_sdpa": ("pallax.kernels.runtime", "has_cudnn_sdpa"),
     "has_cudnn_sdpa_masked": ("pallax.kernels.runtime", "has_cudnn_sdpa_masked"),
+    "has_cute_dsl": ("pallax.kernels.cute", "has_cute_dsl"),
     "has_mosaic_gpu": ("pallax.kernels.mosaic", "has_mosaic_gpu"),
     "is_gpu_backend": ("pallax.kernels.runtime", "is_gpu_backend"),
+    "kernel_backend": ("pallax.kernels.backend", "kernel_backend"),
     "load_pallax_aot_bundle": ("pallax.kernels.aot_cache", "load_pallax_aot_bundle"),
     "load_function_aot": ("pallax.kernels.aot_cache", "load_function_aot"),
     "make_data_sharding": ("pallax.kernels.distributed", "make_data_sharding"),
@@ -56,16 +82,25 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "paused_gc": ("pallax.kernels.compilation", "paused_gc"),
     "pinned_host_sharding": ("pallax.kernels.runtime", "pinned_host_sharding"),
     "put_pinned_host": ("pallax.kernels.runtime", "put_pinned_host"),
+    "resolve_kernel_backend": ("pallax.kernels.backend", "resolve_kernel_backend"),
     "sample_distinct_indices": ("pallax.kernels.buckets", "sample_distinct_indices"),
     "sample_distinct_indices_batch_gpu": ("pallax.kernels.buckets", "sample_distinct_indices_batch_gpu"),
     "sample_distinct_indices_from_key": ("pallax.kernels.buckets", "sample_distinct_indices_from_key"),
+    "set_kernel_backend": ("pallax.kernels.backend", "set_kernel_backend"),
     "shard_batch": ("pallax.kernels.distributed", "shard_batch"),
     "sharded_extract_sift_batch": ("pallax.kernels.distributed", "sharded_extract_sift_batch"),
     "sharded_match_pairs_batch": ("pallax.kernels.distributed", "sharded_match_pairs_batch"),
     "sharded_patchmatch_mvs": ("pallax.kernels.distributed", "sharded_patchmatch_mvs"),
     "sharded_verify_two_view_batch": ("pallax.kernels.distributed", "sharded_verify_two_view_batch"),
+    "use_cute_backend": ("pallax.kernels.backend", "use_cute_backend"),
+    "use_mosaic_backend": ("pallax.kernels.backend", "use_mosaic_backend"),
 }
 
-__getattr__, __dir__ = make_lazy_loader(__name__, _LAZY_EXPORTS, globals(), submodules=("aot_cache", "buckets", "compilation", "distributed", "mosaic", "runtime",))
+__getattr__, __dir__ = make_lazy_loader(
+    __name__,
+    _LAZY_EXPORTS,
+    globals(),
+    submodules=("aot_cache", "backend", "buckets", "compilation", "cute", "distributed", "mosaic", "runtime"),
+)
 
 __all__ = sorted(_LAZY_EXPORTS)

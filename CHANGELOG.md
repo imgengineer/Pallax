@@ -4,6 +4,18 @@ All notable changes to **Pallax** are documented in this file.
 
 ## [Unreleased]
 
+### NVIDIA CuTe DSL GPU Kernel Backend (`sm_80+`)
+
+- **Full 18-Kernel NVIDIA CuTe DSL Backend (`pallax/kernels/cute/`, `pallax/kernels/backend.py`)**:
+  - Implemented a first-class, optional **NVIDIA CuTe DSL** (`cutlass.cute` + `cutlass.jax.cutlass_call`) GPU kernel backend symmetric with `pallax/kernels/mosaic/` across all 18 production GPU kernels:
+    - **SIFT (`pallax/kernels/cute/sift.py`)**: 1D/2D separable Gaussian blur (static & dynamic sigma), 3D DoG extrema, fused SMEM orientation histogram + 2× smooth + parabolic top-2 peaks, and 128-D trilinear descriptor histogram.
+    - **Geometry, Matching & RoMa v2 (`pallax/kernels/cute/geometry.py`)**: Sampson / Homography / PnP MSAC scorers, FP32 & FP16 Tensor Core Top-2 descriptor matching (warp butterfly Top-2 + Split-Row column argmax), and warp-per-pixel RoMa v2 local correlation (`local_correlation_nhwc`).
+    - **PatchMatch MVS (`pallax/kernels/cute/mvs.py`)**: Two-pass parity-split bilateral reference pre-whitening, 8-neighbor red-black star plane propagation, and KDA-tuned 8×16 2D CTA dual-hypothesis `cute_mvs_eval_cost_pair` (bank-conflict-free row-major 32-bit packed SMEM weights, in-register Top-4 keeping SMEM at 12.8 KB/CTA, hoisted source-plane addresses, and 5-way decoupled MLP predicated 64-bit `ld.global.nc.v2.u32` quad loads).
+    - **CASPAR BA (`pallax/kernels/cute/caspar.py`)**: Single-barrier parallel warp-to-SMEM block reductions across `bc_linearize`, `schur_precond`, `schur_fwd`, and `schur_bwd` (supporting AoS & SoA point layouts and Brown-Conrady intrinsic caches).
+  - Added thread/contextvar-safe runtime backend dispatch (`PALLAX_KERNEL_BACKEND=auto|mosaic|cute|xla`, `pallax.get_kernel_backend`, `pallax.set_kernel_backend`, `pallax.kernel_backend`, `pallax.available_kernel_backends`) wired into all `pallax/kernels/mosaic/` entry points with full `jax.jit`, `jax.vmap` (`expand_dims`), `allow_cuda_graph=True`, AD, and CPU/missing-`cutlass` fallback parity (`-W error::DeprecationWarning` clean via `cutlass.memory.SmemAllocator`).
+  - Added optional packaging extras `cute-cu12` / `cute-cu13` in `pyproject.toml`, expanded `pallax info` to report `kernel_backend`, `available_kernel_backends`, `cute_dsl`, and `cute_dsl_version`, added comprehensive parity/vmap/AD/fallback test suite `tests/test_cute_dsl_backend.py`, and fixed Ampere TF32 fallback truncation by enforcing `Precision.HIGHEST` on XLA fallbacks of `mosaic_{sampson,homography,pnp}_msac_scores`.
+  - **Verified A100 80GB (`sm_80`, `jax[cuda13]==0.12.2`, `nvidia-cutlass-dsl==4.9.1`) Head-to-Head vs Mosaic GPU**: CuTe DSL beats Mosaic GPU on **13/18** individual kernels (`mvs_propagate_planes_8nb` **3.18×**, `local_correlation_nhwc` **2.62×**, `mvs_precompute_ref_bilateral` **2.43×**, `match_descriptors_top2 FP16 TC` **1.70×**, `sift_dog_extrema_3d` **1.61×**, `caspar_tiled_schur_fwd` **1.56×**, `sift_separable_blur_2d` **1.30×**, `mvs_eval_cost_pair photo` **1.12×**) and end-to-end on Sceaux Castle (**Inc+Poisson** `0.916 s` med / **`0.869 s`** best vs `0.931 s` / `0.912 s`; **Global+Both** `1.004 s` med / **`0.908 s`** best vs `1.527 s` / `1.206 s`, lossless `11/11` reg & `0.548–0.549 px` reproj).
+
 ### Performance & GPU Kernels (Tesla T4 `sm_75` & Ampere A100 `sm_80+`)
 
 - **KDA Hardware-Counter-Driven PatchMatch MVS V3b (`mosaic_mvs_eval_cost_pair`, `pack_mvs_src_quads`)**:

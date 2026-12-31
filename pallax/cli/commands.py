@@ -252,6 +252,12 @@ def cmd_info(args: argparse.Namespace, extra: Sequence[str]) -> int:
 
     from pallax._version import __version__
     from pallax.data.dataloader import has_grain, has_opencv
+    from pallax.kernels.backend import (
+        available_kernel_backends,
+        get_kernel_backend,
+        resolve_kernel_backend,
+    )
+    from pallax.kernels.cute.runtime import get_cute_dsl_version, has_cute_dsl
     from pallax.kernels.mosaic import has_mosaic_gpu
     from pallax.kernels.runtime import has_cudnn_sdpa
 
@@ -263,7 +269,12 @@ def cmd_info(args: argparse.Namespace, extra: Sequence[str]) -> int:
         "flax_version": flax.__version__,
         "devices": [str(d) for d in jax.devices()],
         "backend": jax.default_backend(),
+        "kernel_backend": resolve_kernel_backend(),
+        "kernel_backend_preference": get_kernel_backend(),
+        "available_kernel_backends": list(available_kernel_backends()),
         "mosaic_gpu": has_mosaic_gpu(),
+        "cute_dsl": has_cute_dsl(),
+        "cute_dsl_version": get_cute_dsl_version(),
         "cudnn_sdpa": has_cudnn_sdpa(),
         "grain": has_grain(),
         "opencv": has_opencv(),

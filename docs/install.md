@@ -10,7 +10,7 @@
 
 - **Python**：`>=3.12`
 - **核心依赖**（见 [`pyproject.toml`](../pyproject.toml)）：`jax>=0.11.0`、`flax>=0.12.0`、`flatbuffers>=25.0`、`grain>=0.2.19`、`opencv-python-headless>=4.10`、`numpy>=2.0`、`scipy>=1.14`、`pillow>=11.0`
-- **NVIDIA GPU（可选）**：CUDA 13（`jax[cuda13]>=0.11.0`）或 CUDA 12（`jax[cuda12]>=0.11.0`）
+- **NVIDIA GPU（可选）**：CUDA 13（`jax[cuda13]>=0.11.0`）或 CUDA 12（`jax[cuda12]>=0.11.0`）；Ampere `sm_80+` GPU 可选安装 NVIDIA CuTe DSL（`cute-cu13` / `cute-cu12`，依赖 `nvidia-cutlass-dsl>=4.3.0`）
 - **开发测试**：`pytest>=8.0`、`optax>=0.2.0`、`ruff>=0.8`
 
 ---
@@ -26,7 +26,10 @@ cd Pallax
 # NVIDIA CUDA 13（推荐）
 pip install -e ".[cuda13,dev]"
 
-# NVIDIA CUDA 12
+# NVIDIA CUDA 13 + 可选 NVIDIA CuTe DSL 核后端（Ampere sm_80+）
+pip install -e ".[cuda13,cute-cu13,dev]"
+
+# NVIDIA CUDA 12（可追加 cute-cu12 启用 CuTe DSL）
 pip install -e ".[cuda12,dev]"
 
 # 仅 CPU（本地开发、模型工具与离线单测）
@@ -40,8 +43,8 @@ git clone https://github.com/imgengineer/Pallax.git
 cd Pallax
 
 uv venv --python 3.12
-# GPU (CUDA 13)
-uv pip install -e ".[cuda13,dev]"
+# GPU (CUDA 13 + CuTe DSL)
+uv pip install -e ".[cuda13,cute-cu13,dev]"
 # 或 CPU-only
 uv pip install -e ".[dev]"
 ```
@@ -52,6 +55,7 @@ uv pip install -e ".[dev]"
 
 | 环境变量 | 推荐值 | 作用说明 |
 | --- | --- | --- |
+| `PALLAX_KERNEL_BACKEND` | `auto` / `mosaic` / `cute` / `xla` | 选择 GPU 自定义核后端：`auto` 默认使用 Pallas Mosaic GPU，`cute` 启用 NVIDIA CuTe DSL 后端（`sm_80+`，不可用时自动安全回退 XLA），`xla` 强制纯 XLA；也可在代码中通过 `with pallax.kernel_backend("cute"):` 局部切换 |
 | `XLA_PYTHON_CLIENT_PREALLOCATE` | `false` | 避免 JAX 启动时预占 75–90% 显存；在 15–16 GB 显存卡或多任务共享 GPU 上强烈推荐开启 |
 | `PALLAX_XLA_CACHE_DIR` | `~/.cache/pallax_xla` | XLA 编译产物与 autotune 持久化磁盘缓存，显著降低新进程冷启动耗时 |
 | `PALLAX_AOT_CACHE_DIR` | `~/.cache/pallax_aot` | 可选的 `.jaxaot` 预编译内核包目录（通过 `pallax export-aot` 生成） |

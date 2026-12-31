@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 import pallax.kernels.mosaic as _mk
+from pallax.kernels.backend import resolve_kernel_backend
 from .runtime import (
     _is_ad_tracing,
     _pad_axis_multiple,
@@ -23,7 +24,11 @@ from .runtime import (
 )
 
 def mosaic_blur_1d_horizontal(img_2d: jnp.ndarray, weights: Tuple[float, ...]) -> jnp.ndarray:
-    """Fused 128-wide Mosaic GPU horizontal 1D convolution (vmap-safe named axes)."""
+    """Fused 128-wide horizontal 1D convolution (vmap-safe, Mosaic GPU / CuTe DSL)."""
+    if resolve_kernel_backend() == "cute":
+        from pallax.kernels.cute.sift import cute_blur_1d_horizontal
+
+        return cute_blur_1d_horizontal(img_2d, weights)
     H, _W = img_2d.shape
     k_len = len(weights)
     r = k_len // 2
@@ -51,7 +56,11 @@ def mosaic_blur_1d_horizontal(img_2d: jnp.ndarray, weights: Tuple[float, ...]) -
 
 
 def mosaic_blur_1d_vertical(img_2d: jnp.ndarray, weights: Tuple[float, ...]) -> jnp.ndarray:
-    """4-row register-blocked 128-wide Mosaic GPU vertical 1D convolution (cuts HBM reads ~3x)."""
+    """4-row register-blocked 128-wide vertical 1D convolution (cuts HBM reads ~3x)."""
+    if resolve_kernel_backend() == "cute":
+        from pallax.kernels.cute.sift import cute_blur_1d_vertical
+
+        return cute_blur_1d_vertical(img_2d, weights)
     k_len = len(weights)
     r = k_len // 2
     img_h4, orig_h = _pad_axis_multiple(img_2d, 0, 4)
@@ -94,7 +103,11 @@ def mosaic_blur_1d_vertical(img_2d: jnp.ndarray, weights: Tuple[float, ...]) -> 
 
 
 def mosaic_blur_1d_horizontal_dynamic(img_2d: jnp.ndarray, w_1d: jnp.ndarray) -> jnp.ndarray:
-    """Dynamic-weight 128-wide Mosaic GPU horizontal 1D convolution (reusable across sigmas via scan)."""
+    """Dynamic-weight 128-wide horizontal 1D convolution (reusable across sigmas via scan)."""
+    if resolve_kernel_backend() == "cute":
+        from pallax.kernels.cute.sift import cute_blur_1d_horizontal_dynamic
+
+        return cute_blur_1d_horizontal_dynamic(img_2d, w_1d)
     H, _W = img_2d.shape
     k_len = int(w_1d.shape[0])
     r = k_len // 2
@@ -125,11 +138,15 @@ def mosaic_blur_1d_horizontal_dynamic(img_2d: jnp.ndarray, w_1d: jnp.ndarray) ->
 
 
 def mosaic_blur_1d_vertical_dynamic(img_2d: jnp.ndarray, w_1d: jnp.ndarray) -> jnp.ndarray:
-    """Dynamic-weight 1-load-per-row 4-row register-blocked Mosaic GPU vertical 1D convolution.
+    """Dynamic-weight 1-load-per-row 4-row register-blocked vertical 1D convolution.
 
     Zero-pads ``w_1d`` by 3 on each side so every input row is loaded ONCE from HBM and reused
-    across 4 output rows in registers while sharing ONE compiled Mosaic binary across all sigmas!
+    across 4 output rows in registers while sharing ONE compiled GPU binary across all sigmas!
     """
+    if resolve_kernel_backend() == "cute":
+        from pallax.kernels.cute.sift import cute_blur_1d_vertical_dynamic
+
+        return cute_blur_1d_vertical_dynamic(img_2d, w_1d)
     k_len = int(w_1d.shape[0])
     r = k_len // 2
     img_h4, orig_h = _pad_axis_multiple(img_2d, 0, 4)
@@ -195,13 +212,19 @@ def _xla_separable_blur_2d(img: jnp.ndarray, k1d: jnp.ndarray) -> jnp.ndarray:
 
 
 def mosaic_separable_blur_2d_dynamic(img: jnp.ndarray, w_1d: jnp.ndarray) -> jnp.ndarray:
-    """Dynamic-weight 2D separable blur via Pallas Mosaic GPU (auto-fallback to XLA on CPU).
+    """Dynamic-weight 2D separable blur via Mosaic GPU or CuTe DSL (auto-fallback to XLA on CPU).
 
     Accepts a traced 1D float32 kernel ``w_1d (K_max,)`` so multiple Gaussian sigmas inside a
-    SIFT octave compile only 2 Mosaic kernels instead of 10 (~7.7x faster cold compile!).
+    SIFT octave compile only 2 GPU kernels instead of 10 (~7.7x faster cold compile!).
     """
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.sift import cute_separable_blur_2d_dynamic
+
+        return cute_separable_blur_2d_dynamic(img, w_1d)
     if (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(img, w_1d)
         and img.dtype == jnp.float32
         and img.ndim == 2
@@ -214,7 +237,12 @@ def mosaic_separable_blur_2d_dynamic(img: jnp.ndarray, w_1d: jnp.ndarray) -> jnp
 
 
 def mosaic_separable_blur_2d(img: jnp.ndarray, sigma: float, truncate: float = 3.0) -> jnp.ndarray:
-    """2D separable Gaussian blur via Pallas Mosaic GPU (auto-fallback to XLA on CPU)."""
+    """2D separable Gaussian blur via Mosaic GPU or CuTe DSL (auto-fallback to XLA on CPU)."""
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.sift import cute_separable_blur_2d
+
+        return cute_separable_blur_2d(img, sigma, truncate=truncate)
     if sigma < 1e-4:
         return img
     radius = max(1, int(np.ceil(truncate * sigma)))
@@ -224,7 +252,8 @@ def mosaic_separable_blur_2d(img: jnp.ndarray, sigma: float, truncate: float = 3
     weights = tuple(float(v) for v in k)
 
     if (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(img)
         and img.dtype == jnp.float32
         and img.ndim == 2
@@ -237,17 +266,23 @@ def mosaic_separable_blur_2d(img: jnp.ndarray, sigma: float, truncate: float = 3
 
 
 def mosaic_dog_extrema_3d(dog: jnp.ndarray, peak_thresh_pre: float) -> jnp.ndarray:
-    """4-row register-blocked Mosaic GPU 26-neighbor 3D (scale, y, x) DoG extrema detector.
+    """4-row register-blocked 26-neighbor 3D (scale, y, x) DoG extrema detector (Mosaic/CuTe/XLA).
 
-    Shares overlapping scale & row loads in registers across 4 output rows per thread block,
+    Shares overlapping scale & row loads in registers/SMEM across 4 output rows per thread block,
     cutting global HBM loads by ~2x vs naive per-pixel 3D stencil.
     """
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.sift import cute_dog_extrema_3d
+
+        return cute_dog_extrema_3d(dog, peak_thresh_pre)
     L, H, W = dog.shape
     S = L - 2
     H_in, W_in = H - 2, W - 2
 
     if (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(dog)
         and dog.dtype == jnp.float32
         and H_in >= 8
@@ -418,8 +453,15 @@ def mosaic_sift_orientation_hist_peaks(
     if K == 0:
         return jnp.zeros((0, 2), dtype=jnp.float32), jnp.zeros((0, 2), dtype=bool)
 
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.sift import cute_sift_orientation_hist_peaks
+
+        return cute_sift_orientation_hist_peaks(b0, w0, w1, ok)
+
     if (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(w0, w1)
         and b0.dtype == jnp.int32
         and w0.dtype == jnp.float32
@@ -534,7 +576,7 @@ def mosaic_sift_descriptor_hist_128(
     cell_pidx: jnp.ndarray,
     cell_wsp: jnp.ndarray,
 ) -> jnp.ndarray:
-    """Spatial-cell coalesced 128-D SIFT descriptor histogram (Mosaic GPU + XLA fallback).
+    """Spatial-cell coalesced 128-D SIFT descriptor histogram (Mosaic GPU / CuTe DSL / XLA).
 
     Args:
         bo0: ``int32[256, K]`` primary orientation bin in ``[0, 7]``.
@@ -550,8 +592,15 @@ def mosaic_sift_descriptor_hist_128(
     if K == 0:
         return jnp.zeros((128, 0), dtype=jnp.float32)
 
+    backend = resolve_kernel_backend()
+    if backend == "cute":
+        from pallax.kernels.cute.sift import cute_sift_descriptor_hist_128
+
+        return cute_sift_descriptor_hist_128(bo0, m0, m1, cell_pidx, cell_wsp)
+
     if (
-        _mk.has_mosaic_gpu()
+        backend == "mosaic"
+        and _mk.has_mosaic_gpu()
         and not _is_ad_tracing(m0, m1, cell_wsp)
         and bo0.dtype == jnp.int32
         and m0.dtype == jnp.float32

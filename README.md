@@ -2,13 +2,14 @@
 
 # Pallax
 
-**基于 JAX、Flax NNX 与 Pallas Mosaic GPU 的高性能三维重建引擎（特征提取与神经匹配、增量/全局/分层 SfM、光束法平差、PatchMatch MVS 与表面网格重建）。**
+**基于 JAX、Flax NNX 与双 GPU 核后端（Pallas Mosaic GPU / NVIDIA CuTe DSL）的高性能三维重建引擎（特征提取与神经匹配、增量/全局/分层 SfM、光束法平差、PatchMatch MVS 与表面网格重建）。**
 
 <p>
   <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2E5A84?style=flat-square&labelColor=0F172A">
   <img alt="JAX" src="https://img.shields.io/badge/JAX-0.11%2B-334155?style=flat-square&labelColor=0F172A">
   <img alt="Flax NNX" src="https://img.shields.io/badge/Flax-NNX-2E5A84?style=flat-square&labelColor=0F172A">
   <img alt="Pallas Mosaic GPU" src="https://img.shields.io/badge/Pallas-Mosaic%20GPU-334155?style=flat-square&labelColor=0F172A">
+  <img alt="NVIDIA CuTe DSL" src="https://img.shields.io/badge/NVIDIA-CuTe%20DSL-2E5A84?style=flat-square&labelColor=0F172A">
   <a href="https://github.com/imgengineer/Pallax/actions/workflows/tests.yml"><img alt="CI" src="https://github.com/imgengineer/Pallax/actions/workflows/tests.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square&labelColor=0F172A"></a>
 </p>
@@ -25,7 +26,7 @@
 - **经典 + 神经视觉前端（Flax NNX）**：GPU SIFT / RootSIFT / DSP-SIFT / 白墙增强预设，以及零 PyTorch 依赖的预训练 **ALIKED**、**SuperPoint**、**LightGlue**、**DINOv2 / DINOv3** 与稠密 **RoMa v2**。
 - **完整几何与多路线 SfM**：覆盖 COLMAP 全部 **12 种相机模型（ID 0–11）**、精确 GPU 5 点 Nistér `E` / 7 点 `F` / 4 点 `H` / 3 点 Lambda-Twist `P3P`、多相机 Kruppa 自标定与平面焦距传播、**增量式 SfM**、**论文级 GLOMAP 全局 SfM**（Pan et al., ECCV 2024）、**谱切割分层 SfM**、多目 **Rig** 约束与 **Ceres / CASPAR** GPU 稀疏 Schur / 无矩阵 JVP-VJP 光束法平差。
 - **高性能稠密重建与网格化**：全 12 模型 GPU 去畸变与极线校正、FP16 纹理多尺度 PatchMatch MVS、跨视角去重立体融合（支持 `DiskLRUArrayCache` 流式缓存、前景掩码与 3D 包围盒）、**JAX 3D cuFFT Screened Poisson** 与 **Delaunay** 表面网格重建。
-- **Pallas Mosaic GPU 与多卡扩展**：内置 `plgpu.kernel` 自定义 CUDA 核函数（支持 Turing `sm_75` 至 Hopper/Blackwell `sm_90a`/`sm_100a`）、`jax.export` `.jaxaot` AOT 预编译缓存与 `jax.sharding` 多 GPU SPMD 自动分片。
+- **双自定义 GPU 核后端（Pallas Mosaic GPU + NVIDIA CuTe DSL）与多卡扩展**：内置 `plgpu.kernel`（`sm_75`–`sm_120`）与基于 `cutlass.cute` / `cutlass.jax.cutlass_call` 的 **NVIDIA CuTe DSL**（`sm_80+`）全 18 算子后端（通过 `PALLAX_KERNEL_BACKEND=cute` 或 `with pallax.kernel_backend("cute"):` 零改动切换），并支持 `jax.export` `.jaxaot` AOT 预编译缓存与 `jax.sharding` 多 GPU SPMD 自动分片。
 
 ---
 
@@ -40,14 +41,17 @@ cd Pallax
 # NVIDIA CUDA 13（推荐）
 pip install -e ".[cuda13]"
 
-# NVIDIA CUDA 12
+# NVIDIA CUDA 13 + 可选 NVIDIA CuTe DSL 核后端（Ampere sm_80+）
+pip install -e ".[cuda13,cute-cu13]"
+
+# NVIDIA CUDA 12（可加 cute-cu12 启用 CuTe DSL）
 pip install -e ".[cuda12]"
 
 # 仅 CPU（开发、单测与稀疏模型处理）
 pip install -e ".[dev]"
 ```
 
-详细依赖、环境变量（`PALLAX_XLA_CACHE_DIR`、`PALLAX_AOT_CACHE_DIR`、`PALLAX_CACHE_DIR`、`HF_TOKEN`）与 `uv` 用法见 [安装指南](docs/install.md)。
+详细依赖、环境变量（`PALLAX_KERNEL_BACKEND`、`PALLAX_XLA_CACHE_DIR`、`PALLAX_AOT_CACHE_DIR`、`PALLAX_CACHE_DIR`、`HF_TOKEN`）与 `uv` 用法见 [安装指南](docs/install.md)。
 
 ---
 
@@ -130,7 +134,7 @@ print(out.reconstruction.summary())
 | **增量、全局与分层 SfM / Rig** | [`pallax/solvers/sfm/`](pallax/solvers/sfm/), [`pallax/solvers/global_sfm/`](pallax/solvers/global_sfm/), [`pallax/solvers/hierarchical.py`](pallax/solvers/hierarchical.py), [`pallax/solvers/rig.py`](pallax/solvers/rig.py) | 多模型增量式 SfM、GPS/ENU 度量位姿先验、谱归一化切割分层 SfM、论文级 **GLOMAP 全局 SfM**（MST + 平滑 L1 / Geman–McClure 旋转平均 + 联合相机/三维点定位 + 零重叠多目 Rig 融合） |
 | **光束法平差（Ceres & CASPAR）** | [`pallax/solvers/bundle_adjustment/`](pallax/solvers/bundle_adjustment/) | 全 12 相机模型稀疏块 Schur-Complement LM（Cholesky / Block-Jacobi PCG / 无矩阵 `jax.jvp`/`jax.vjp` Schur-PCG）、COLMAP 4.2 `caspar` GPU PCG 后端、GPS 位姿先验 BA 与多目 Rig BA |
 | **去畸变、PatchMatch MVS 与网格** | [`pallax/geometry/undistort.py`](pallax/geometry/undistort.py), [`pallax/dense/mvs/`](pallax/dense/mvs/), [`pallax/dense/fusion.py`](pallax/dense/fusion.py), [`pallax/dense/meshing.py`](pallax/dense/meshing.py) | 全 12 模型 GPU 去畸变与极线校正；FP16 纹理粗到细 PatchMatch MVS；跨视角去重融合（`DiskLRUArrayCache`、前景掩码、3D 包围盒）；JAX 3D cuFFT Screened Poisson 与 3D Delaunay 网格 |
-| **Pallas Mosaic GPU、AOT 与多卡** | [`pallax/kernels/`](pallax/kernels/) | `plgpu.kernel` 自定义 CUDA 核（Turing `sm_75` 至 Hopper/Blackwell `sm_90a`/`sm_100a`/`sm_120`）、`jax.export` `.jaxaot` AOT 预编译、4× 形状分桶与 `jax.sharding` 多 GPU SPMD |
+| **Mosaic GPU / CuTe DSL、AOT 与多卡** | [`pallax/kernels/`](pallax/kernels/) | 双 GPU 自定义核后端：`plgpu.kernel`（`sm_75`–`sm_120`）与 **NVIDIA CuTe DSL**（`pallax/kernels/cute/`，`sm_80+`，通过 `PALLAX_KERNEL_BACKEND=cute` 切换）；`jax.export` `.jaxaot` AOT 预编译、4× 形状分桶与 `jax.sharding` 多 GPU SPMD |
 | **COLMAP 4.2.1 互通与数据加载** | [`pallax/io/`](pallax/io/), [`pallax/data/`](pallax/data/) | 11 表 SQLite `database.db`、BIN/TXT 稀疏模型、`PLY`/`NVM`/`BUNDLER`/`VRML`/`CAM` 导出、合成数据集生成、EXIF/GPS 解析与 Google Grain + OpenCV 预取解码 |
 
 ---
