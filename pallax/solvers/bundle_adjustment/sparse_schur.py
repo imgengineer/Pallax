@@ -87,8 +87,8 @@ def compute_camera_clusters(
     G = int(min(g_raw, max(1, int(n_real))))
 
     # Camera centers C_i = -R_i^T t_i
-    R_r = np.asarray(Rs_np[:n_real], dtype=np.float64)
-    t_r = np.asarray(ts_np[:n_real], dtype=np.float64)
+    R_r = np.asarray(Rs_np, dtype=np.float64)[:n_real]
+    t_r = np.asarray(ts_np, dtype=np.float64)[:n_real]
     centers = -np.einsum("nji,nj->ni", R_r, t_r)
     finite = np.all(np.isfinite(centers), axis=-1)
     if np.any(finite):
@@ -442,7 +442,7 @@ def assemble_sparse_schur_csr(
     U_blk = np.asarray(U_pose_blocks, dtype=np.float64).copy()
     if H_prior is not None:
         U_blk += np.asarray(H_prior, dtype=np.float64)
-    U_damp_p = np.asarray(U_damp[:D], dtype=np.float64).reshape(N_img, 6)
+    U_damp_p = np.asarray(U_damp, dtype=np.float64)[:D].reshape(N_img, 6)
     for k in range(6):
         U_blk[:, k, k] += U_damp_p[:, k]
 
@@ -495,7 +495,7 @@ def assemble_sparse_schur_csr(
                         prev -= sub_kk[a, b]
 
     # Convert block dictionary into scalar COO -> CSR, enforcing active_c mask
-    act = np.asarray(active_c[:D], dtype=np.float64) > 0.5
+    act = np.asarray(active_c, dtype=np.float64)[:D] > 0.5
     n_blk = len(block_map)
     rows = np.empty((n_blk, 6, 6), dtype=np.int32)
     cols = np.empty((n_blk, 6, 6), dtype=np.int32)
