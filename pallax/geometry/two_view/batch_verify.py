@@ -13,6 +13,7 @@ from pallax.kernels.buckets import (
     coarse_bucket_size,
     sample_distinct_indices_batch_gpu,
 )
+from pallax.kernels.compilation import pallax_jit
 from pallax.geometry.camera import (
     FAMILY_SLOT,
     unproject_keypoints_chunked,
@@ -1145,7 +1146,7 @@ def _verify_uncalibrated_bucket_fundamental(
     return passing_f, pair_f_for_cal, P_w3
 
 
-@jax.jit
+@pallax_jit
 def _project_F_to_essential_batch_gpu(
     F_b: jnp.ndarray,
     K1_b: jnp.ndarray,

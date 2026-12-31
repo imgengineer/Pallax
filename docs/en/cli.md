@@ -2,7 +2,7 @@
 
 # Command-Line Interface (CLI)
 
-`pallax` ships a concise **schema-driven JAX-first CLI** ([`pallax/cli/`](../../pallax/cli/)) with 13 subcommands driven directly by frozen [`ConfigBase`](../../pallax/config.py) dataclasses and JSON configs. Invoke it via `pallax` or `python3 -m pallax`.
+`pallax` ships a concise **schema-driven JAX-first CLI** ([`pallax/cli/`](../../pallax/cli/)) with 15 subcommands driven directly by frozen [`ConfigBase`](../../pallax/config.py) dataclasses and JSON configs. Invoke it via `pallax` or `python3 -m pallax`.
 
 > **Headless Engine Note**: `pallax` does not include a desktop GUI. Open generated `database.db`, `sparse/0`, and `*.ply` artifacts directly in official `colmap gui`, CloudCompare, MeshLab, or Blender.
 
@@ -13,7 +13,7 @@
 ```bash
 pallax help                # Equivalent to -h, --help, or no arguments (skips JAX/XLA init)
 pallax version             # Equivalent to -v, --version (skips JAX/XLA init)
-pallax info                # Prints JSON runtime capabilities (JAX, Flax, devices, Mosaic GPU, cuDNN SDPA, Grain, OpenCV)
+pallax info                # Prints JSON runtime capabilities (JAX, Flax, devices, Mosaic GPU, CuTe DSL, exec cache, cuDNN SDPA, Grain, OpenCV)
 pallax <command> -h        # Subcommand-specific help
 pallax --seed 42 <cmd> ... # Optional NumPy random seed
 ```
@@ -34,7 +34,7 @@ CLI --section.field flags  >  -o/--override KEY=VAL  >  --config config.json  > 
 - `aliked_lg`: Pretrained `ALIKED-N16ROT` + `LightGlue`
 - `sift_lg`: White-wall boosted SIFT + `SIFT-LightGlue`
 - `splg_dino`: Low-threshold `SuperPoint` + `LightGlue` + DINOv3 retrieval
-- `romav2_dino`: Dense `RoMa v2` + zero-cost DINOv3 ViT-L retrieval (`reconstruct` and `export-config`)
+- `romav2_dino`: Dense `RoMa v2` + zero-cost DINOv3 ViT-L retrieval (`reconstruct`, `batch`, `serve`, and `export-config`)
 
 ### 2. JSON Configs (`--config` / `export-config`)
 
@@ -69,21 +69,23 @@ Booleans accept `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off` (case-insensitiv
 
 ---
 
-## All 13 Subcommands
+## All 15 Subcommands
 
 | Subcommand | Description |
 | --- | --- |
-| `reconstruct` | End-to-end 3D reconstruction (extraction → matching → verification → sparse SfM → optional dense MVS & meshing) |
-| `extract` | Feature extraction into workspace `database.db` |
-| `match` | Feature matching and two-view geometric verification |
-| `sfm` | Sparse Structure-from-Motion (`incremental` / `global` / `hierarchical`) |
+| `reconstruct` | End-to-end 3D reconstruction (extraction → matching → verification → sparse SfM → optional dense MVS & meshing; supports `--worker SOCK` zero-JAX client) |
+| `batch` | Reconstruct multiple scenes inside one warmed GPU process (`--manifest jobs.json` or `--scenes-dir DIR --output-dir DIR`) |
+| `serve` | Resident warm-GPU worker server over Unix socket (`--socket PATH`) or `--stdio` JSONL (plus `--ping` / `--shutdown`) |
+| `extract` | Feature extraction into workspace `database.db` (supports `--worker SOCK`) |
+| `match` | Feature matching and two-view geometric verification (supports `--worker SOCK`) |
+| `sfm` | Sparse Structure-from-Motion (`incremental` / `global` / `hierarchical`, supports `--worker SOCK`) |
 | `ba` | Standalone GPU Bundle Adjustment (`ceres` / `caspar`) on a sparse model |
-| `dense` | Undistortion, PatchMatch MVS, stereo fusion, and optional meshing |
+| `dense` | Undistortion, PatchMatch MVS, stereo fusion, and optional meshing (supports `--worker SOCK`) |
 | `mesh` | Screened Poisson or Delaunay surface meshing from a PLY point cloud |
 | `model` | Sparse model utilities (`analyze`, `convert`, `compare`, `merge`, `orient`, `filter`, `color`, `synthetic`) |
 | `export-config` | Export resolved `PipelineConfig` as JSON (skips JAX/XLA init) |
 | `export-aot` | Precompile and export a `.jaxaot` StableHLO kernel bundle |
-| `info` | Print JSON hardware and runtime backend capabilities |
+| `info` | Print JSON hardware, kernel backend, and executable disk-cache capabilities |
 | `version` | Print `Pallax` version string |
 | `help` | Show top-level CLI help |
 
@@ -104,8 +106,34 @@ pallax reconstruct \
   --masks /path/to/masks \           # optional mask directory
   --single-camera-per-folder \       # share intrinsics per subfolder
   --aot-cache ~/.cache/pallax_aot \  # optional .jaxaot bundle dir
+  --worker /tmp/pallax.sock \        # optional: zero-JAX dispatch to resident pallax serve (~1s E2E)
   --save-config ws/config.json \     # save resolved JSON config
   -o sfm.shared_camera=true
+```
+
+### Multi-Scene Batch & Resident Worker: `batch` / `serve`
+
+```bash
+# 1. Reconstruct a directory of scenes (or JSON manifest) in one warmed GPU process (~0.85s/scene steady)
+pallax batch \
+  --scenes-dir /data/scenes \
+  --output-dir /data/outputs \
+  --mapper global --mesher poisson --dense \
+  --continue-on-error --report /data/outputs/batch_report.json
+
+# Or supply an explicit JSON manifest with per-scene overrides
+pallax batch --manifest jobs.json --report batch_report.json
+
+# 2. Launch a resident warm-GPU worker (Unix socket or --stdio JSONL)
+pallax serve \
+  --socket /tmp/pallax.sock \
+  --warmup-images /data/sample_scene/images \
+  --mapper global --mesher both --dense &
+
+# 3. Dispatch fresh shell invocations with zero JAX import (~0.93–1.01s total shell wall-clock on A100)
+pallax serve --socket /tmp/pallax.sock --ping
+pallax reconstruct --worker /tmp/pallax.sock --images /data/scene1/images --workspace /data/ws1
+pallax serve --socket /tmp/pallax.sock --shutdown
 ```
 
 ### Modular Stages: `extract` / `match` / `sfm` / `dense`

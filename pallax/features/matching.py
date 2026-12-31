@@ -12,7 +12,6 @@ Supports:
 from __future__ import annotations
 
 from collections import defaultdict
-from functools import partial
 from pathlib import Path
 import struct
 from typing import Dict, List, Optional, Sequence, Set, Tuple
@@ -22,6 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from pallax.kernels.buckets import bucket_size, coarse_bucket_size, pad_array, pad_with_mask
+from pallax.kernels.compilation import pallax_jit
 from pallax.config import MatchConfig
 from pallax.data.exif import wgs84_to_enu
 from pallax.features.sift import ImageFeatures
@@ -79,7 +79,7 @@ def _match_descriptors_core(
     return nn12.astype(jnp.int32), valid, d1
 
 
-@partial(jax.jit, static_argnames=("cross_check", "use_fp16_tc", "use_mosaic"))
+@pallax_jit(autotune=True, static_argnames=("cross_check", "use_fp16_tc", "use_mosaic"))
 def _match_descriptors_jax(
     desc1: jnp.ndarray,
     desc2: jnp.ndarray,
@@ -96,7 +96,7 @@ def _match_descriptors_jax(
     )
 
 
-@partial(jax.jit, static_argnames=("use_fp16_tc",))
+@pallax_jit(static_argnames=("use_fp16_tc",))
 def _normalize_desc_bank_gpu(
     d_bank_raw: jnp.ndarray,
     v_bank_raw: jnp.ndarray,
@@ -112,7 +112,7 @@ def _normalize_desc_bank_gpu(
     return d_norm.astype(out_dtype), fin
 
 
-@partial(jax.jit, static_argnames=("cross_check", "use_fp16_tc", "use_mosaic"))
+@pallax_jit(autotune=True, static_argnames=("cross_check", "use_fp16_tc", "use_mosaic"))
 def _match_pair_chunk_jax(
     descs1_bank: jnp.ndarray,
     valids1_bank: jnp.ndarray,
@@ -211,7 +211,7 @@ def _pairwise_geom_error_sq(
     return jnp.where(f_ok & jnp.isfinite(err_raw), err_raw, jnp.inf)
 
 
-@partial(jax.jit, static_argnames=("cross_check", "use_homography", "use_fp16_tc"))
+@pallax_jit(autotune=True, static_argnames=("cross_check", "use_homography", "use_fp16_tc"))
 def _guided_match_jax(
     desc1: jnp.ndarray,
     desc2: jnp.ndarray,
@@ -254,7 +254,7 @@ def _guided_match_jax(
     return nn12, valid
 
 
-@partial(jax.jit, static_argnames=("use_homography", "use_fp16_tc"))
+@pallax_jit(autotune=True, static_argnames=("use_homography", "use_fp16_tc"))
 def _guided_match_tile_jax(
     desc1: jnp.ndarray,
     desc2: jnp.ndarray,
@@ -279,7 +279,7 @@ def _guided_match_tile_jax(
     return top2_sim[:, 0], top2_sim[:, 1], top2_idx[:, 0].astype(jnp.int32), col_sim, col_idx
 
 
-@partial(jax.jit, static_argnames=("cross_check", "use_homography", "use_fp16_tc"))
+@pallax_jit(autotune=True, static_argnames=("cross_check", "use_homography", "use_fp16_tc"))
 def _guided_match_tiled_gpu(
     d1_tiles: jnp.ndarray,
     d2_tiles: jnp.ndarray,
@@ -557,7 +557,7 @@ def guided_match_descriptors(
 # ---------------------------------------------------------------------------
 
 
-@jax.jit
+@pallax_jit(autotune=True)
 def _kmeans_train_gpu(
     descs: jnp.ndarray,
     weights: jnp.ndarray,
@@ -586,7 +586,7 @@ def _kmeans_train_gpu(
     return jax.lax.fori_loop(0, num_iters, step, init_centroids)
 
 
-@jax.jit
+@pallax_jit(autotune=True)
 def _kmeans_train_batch_gpu(
     descs_b: jnp.ndarray,
     weights_b: jnp.ndarray,
@@ -599,20 +599,20 @@ def _kmeans_train_batch_gpu(
     )(descs_b, weights_b, init_centroids_b)
 
 
-@jax.jit
+@pallax_jit(autotune=True)
 def _assign_nearest_words_gpu(descs: jnp.ndarray, centroids: jnp.ndarray) -> jnp.ndarray:
     """Assign each descriptor row to its maximum-cosine centroid index on GPU."""
     return jnp.argmax(jnp.matmul(descs, centroids.T), axis=1).astype(jnp.int32)
 
 
-@jax.jit
+@pallax_jit(autotune=True)
 def _quantize_bow_gpu(descs: jnp.ndarray, weights: jnp.ndarray, centroids: jnp.ndarray) -> jnp.ndarray:
     """Quantize bucket-padded descriptors to a visual-word term-frequency histogram on GPU."""
     assign = jnp.argmax(jnp.matmul(descs, centroids.T), axis=1)
     return jax.ops.segment_sum(weights, assign, num_segments=centroids.shape[0])
 
 
-@jax.jit
+@pallax_jit(autotune=True)
 def _quantize_hier2_bow_gpu(
     descs: jnp.ndarray,
     weights: jnp.ndarray,
@@ -628,11 +628,21 @@ def _quantize_hier2_bow_gpu(
     return jax.ops.segment_sum(weights, leaf, num_segments=num_words)
 
 
-_quantize_bow_batch_gpu = jax.jit(jax.vmap(_quantize_bow_gpu, in_axes=(0, 0, None)))
-_quantize_hier2_bow_batch_gpu = jax.jit(jax.vmap(_quantize_hier2_bow_gpu, in_axes=(0, 0, None, None)))
+@pallax_jit(autotune=True)
+def _quantize_bow_batch_gpu(
+    descs: jnp.ndarray, weights: jnp.ndarray, centroids: jnp.ndarray
+) -> jnp.ndarray:
+    return jax.vmap(_quantize_bow_gpu, in_axes=(0, 0, None))(descs, weights, centroids)
 
 
-@partial(jax.jit, static_argnames=("k",))
+@pallax_jit(autotune=True)
+def _quantize_hier2_bow_batch_gpu(
+    descs: jnp.ndarray, weights: jnp.ndarray, c0: jnp.ndarray, c1: jnp.ndarray
+) -> jnp.ndarray:
+    return jax.vmap(_quantize_hier2_bow_gpu, in_axes=(0, 0, None, None))(descs, weights, c0, c1)
+
+
+@pallax_jit(autotune=True, static_argnames=("k",))
 def _topk_similarity_chunk_gpu(
     queries: jnp.ndarray,
     gallery: jnp.ndarray,

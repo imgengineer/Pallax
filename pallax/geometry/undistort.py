@@ -440,6 +440,7 @@ def undistort_reconstruction(
 
     views: Dict[int, UndistortedView] = {}
     shape_buffers: Dict[Tuple[int, int, int, int, np.dtype], list] = {}
+    flushed_keys: set[Tuple[int, int, int, int, np.dtype]] = set()
     pending_singles = []
     prev_batch_fut = None
 
@@ -545,14 +546,19 @@ def undistort_reconstruction(
         cap = _chunk_cap(src_h, src_w)
         if len(buf) >= cap:
             _flush_batch_chunk(buf, out_h, out_w, cap)
+            flushed_keys.add(key)
             buf.clear()
 
-    # Flush remaining partial shape buffers (pad small tails to bucketed batch size when >= 2)
-    for (src_h, src_w, out_h, out_w, _dt), buf in shape_buffers.items():
+    # Flush remaining partial shape buffers: reuse already-compiled ``cap`` bucket when a full
+    # chunk was already flushed for this shape (avoids compiling a second batch size for the tail).
+    for key, buf in shape_buffers.items():
         if not buf:
             continue
-        if len(buf) >= 2:
-            cap = _chunk_cap(src_h, src_w)
+        src_h, src_w, out_h, out_w, _dt = key
+        cap = _chunk_cap(src_h, src_w)
+        if key in flushed_keys:
+            _flush_batch_chunk(buf, out_h, out_w, cap)
+        elif len(buf) >= 2:
             chunk_n = min(cap, 1 << (len(buf) - 1).bit_length())
             _flush_batch_chunk(buf, out_h, out_w, chunk_n)
         else:

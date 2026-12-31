@@ -13,7 +13,6 @@ from typing import Callable, Dict, List, Optional, Tuple
 import jax
 import numpy as np
 
-from pallax.api import _build_lightglue_matcher
 from pallax.config import ALIKEDLightGlueConfig, MatchConfig, PipelineConfig
 from pallax.data.dataloader import iter_feature_images, list_image_paths
 from pallax.data.exif import camera_group_key
@@ -62,10 +61,6 @@ from pallax.kernels.distributed import (
     sharded_verify_two_view_batch,
 )
 from pallax.kernels.runtime import configure_jax_runtime
-from pallax.nn import SuperPointJAX
-from pallax.nn.aliked import ALIKEDPretrainedJAX
-from pallax.nn.dino import extract_dino_features_collection
-from pallax.nn.romav2 import extract_and_match_romav2_collection
 from pallax.solvers.global_sfm import (
     GlobalSfMConfig,
     GlobalSfMMapper,
@@ -314,6 +309,8 @@ def _extract_features(
     need_detector = mode in ("sift", "sift_lg") and dino_mode != "dense_grid"
     aliked_ext = None
     if need_detector and dino_detector == "aliked":
+        from pallax.nn.aliked import ALIKEDPretrainedJAX
+
         aliked_ext = ALIKEDPretrainedJAX(
             ALIKEDLightGlueConfig(
                 enabled=True,
@@ -334,9 +331,13 @@ def _extract_features(
                 extractor = aliked_ext
                 batch_timing_key = "aliked_extraction"
             elif mode == "aliked":
+                from pallax.nn.aliked import ALIKEDPretrainedJAX
+
                 extractor = ALIKEDPretrainedJAX(cfg.aliked_lightglue)
                 batch_timing_key = "aliked_extraction"
             else:
+                from pallax.nn import SuperPointJAX
+
                 extractor = SuperPointJAX(cfg.superpoint_lightglue)
                 batch_timing_key = "superpoint_extraction"
             streaming_queue = _StreamingBatchExtractorQueue(
@@ -445,6 +446,8 @@ def _extract_features(
     global_descriptors: Optional[Dict[int, np.ndarray]] = None
     match_cfg = _effective_match_config(cfg)
     if romav2_enabled:
+        from pallax.nn.romav2 import extract_and_match_romav2_collection
+
         t_rm = time.perf_counter()
         rm_pairs = None
         if match_cfg.mode in ("sequential", "spatial"):
@@ -468,6 +471,8 @@ def _extract_features(
 
     timings["feature_extraction"] = time.perf_counter() - t0
     if dino_enabled and not romav2_enabled:
+        from pallax.nn.dino import extract_dino_features_collection
+
         t_dino = time.perf_counter()
         features, global_descriptors = extract_dino_features_collection(
             dino_rgb_map,
@@ -529,10 +534,16 @@ def _stage_match_and_verify(
         )
         matcher = None
         if mode == "aliked" and cfg.aliked_lightglue.matcher.lower() == "lightglue":
+            from pallax.api import _build_lightglue_matcher
+
             matcher = _build_lightglue_matcher("lightglue_aliked", aliked_cfg=cfg.aliked_lightglue)
         elif mode == "sift_lg":
+            from pallax.api import _build_lightglue_matcher
+
             matcher = _build_lightglue_matcher("lightglue_sift")
         elif mode == "superpoint":
+            from pallax.api import _build_lightglue_matcher
+
             matcher = _build_lightglue_matcher("lightglue_superpoint", superpoint_cfg=cfg.superpoint_lightglue)
 
         if matcher is not None:

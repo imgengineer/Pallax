@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from pallax.kernels.buckets import bucket_size
+from pallax.kernels.compilation import pallax_jit
 
 def _hartley_normalize_2d_np(pts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Hartley isotropic normalization for (N, 2) FP64 points."""
@@ -468,7 +469,7 @@ def _refine_one_homography_jax(
     return jnp.where(ok_fin, H_pol, best_H)
 
 
-@jax.jit
+@pallax_jit
 def _batch_refine_homography_lm_gpu(
     H_inits: jnp.ndarray,
     p1_b: jnp.ndarray,

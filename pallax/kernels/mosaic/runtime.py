@@ -37,6 +37,39 @@ def get_gpu_compute_capability() -> Optional[Tuple[int, int]]:
     return None
 
 
+def _mosaic_probe_sentinel_path():
+    import hashlib
+    import os
+    from pathlib import Path
+
+    cc = get_gpu_compute_capability()
+    try:
+        dev_kind = str(getattr(jax.devices()[0], "device_kind", ""))
+    except Exception:
+        dev_kind = ""
+    sig = f"mosaic_v1|{jax.__version__}|{cc}|{dev_kind}".encode("utf-8")
+    tag = hashlib.sha256(sig).hexdigest()[:16]
+    xla_dir = os.environ.get("PALLAX_XLA_CACHE_DIR") or os.environ.get("JAX_COMPILATION_CACHE_DIR")
+    if not xla_dir:
+        try:
+            cfg_dir = getattr(jax.config, "jax_compilation_cache_dir", None)
+            if cfg_dir:
+                xla_dir = str(cfg_dir)
+        except Exception:
+            xla_dir = None
+    base = Path(xla_dir) if xla_dir else (Path.home() / ".cache" / "pallax_xla")
+    return base / "probes" / f"mosaic_ok_{tag}.txt"
+
+
+def _is_mosaic_probe_cache_enabled() -> bool:
+    import os
+
+    raw = os.environ.get("PALLAX_EXEC_CACHE")
+    if raw is not None and raw.strip().lower() in ("0", "false", "off", "no"):
+        return False
+    return True
+
+
 @lru_cache(maxsize=1)
 def has_mosaic_gpu() -> bool:
     """Return True if running on an NVIDIA CUDA GPU with Pallas Mosaic GPU enabled."""
@@ -46,6 +79,11 @@ def has_mosaic_gpu() -> bool:
         dev = jax.devices()[0]
         if dev.platform != "gpu":
             return False
+
+        if _is_mosaic_probe_cache_enabled():
+            sentinel = _mosaic_probe_sentinel_path()
+            if sentinel.is_file():
+                return True
 
         def _smoke(x_gmem, o_gmem):
             sl = pl.ds(0, 128)
@@ -62,6 +100,13 @@ def has_mosaic_gpu() -> bool:
                 )(x)
             )(jnp.zeros((128,), dtype=jnp.float32))
             _ = float(out[0])
+        if _is_mosaic_probe_cache_enabled():
+            try:
+                sentinel = _mosaic_probe_sentinel_path()
+                sentinel.parent.mkdir(parents=True, exist_ok=True)
+                sentinel.write_text("ok\n", encoding="utf-8")
+            except OSError:
+                pass
         return True
     except Exception:
         return False

@@ -40,6 +40,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from pallax.kernels.compilation import pallax_jit
+
 UNIFIED_DIM = 17
 FAMILY_SLOT = UNIFIED_DIM - 1
 
@@ -1015,7 +1017,7 @@ def check_camera_intrinsics_valid(
     return not (extras.size > 0 and bool(np.any(np.abs(extras) > float(max_extra_param))))
 
 
-@partial(jax.jit, static_argnames=("is_brown_conrady", "return_px"))
+@pallax_jit(static_argnames=("is_brown_conrady", "return_px"))
 def _unproject_flat_gpu(
     pts: jnp.ndarray,
     cam_idx: jnp.ndarray,

@@ -2,7 +2,7 @@
 
 # 命令行接口（CLI）
 
-`pallax` 提供简洁的 **Schema 驱动 JAX-First CLI**（[`pallax/cli/`](../pallax/cli/)），共 13 个子命令，直接由不可变的 [`ConfigBase`](../pallax/config.py) 数据类与 JSON 配置驱动。安装后可通过 `pallax` 或 `python3 -m pallax` 调用。
+`pallax` 提供简洁的 **Schema 驱动 JAX-First CLI**（[`pallax/cli/`](../pallax/cli/)），共 15 个子命令，直接由不可变的 [`ConfigBase`](../pallax/config.py) 数据类与 JSON 配置驱动。安装后可通过 `pallax` 或 `python3 -m pallax` 调用。
 
 > **无桌面 GUI 说明**：`pallax` 不包含桌面 GUI。生成的 `database.db`、`sparse/0` 与 `*.ply` 文件可直接用官方 `colmap gui`、CloudCompare、MeshLab 或 Blender 查看。
 
@@ -13,7 +13,7 @@
 ```bash
 pallax help                # 等价于 -h、--help 或无参数运行（不初始化 JAX/XLA）
 pallax version             # 等价于 -v、--version（不初始化 JAX/XLA）
-pallax info                # 输出 JAX / Flax / 设备 / Mosaic GPU / cuDNN SDPA / Grain / OpenCV 探测 JSON
+pallax info                # 输出 JAX / Flax / 设备 / Mosaic GPU / CuTe DSL / 可执行缓存 / cuDNN SDPA / Grain / OpenCV 探测 JSON
 pallax <command> -h        # 查看指定子命令帮助
 pallax --seed 42 <cmd> ... # 指定可选的全局 NumPy 随机种子
 ```
@@ -35,7 +35,7 @@ pallax --seed 42 <cmd> ... # 指定可选的全局 NumPy 随机种子
 - `aliked_lg`：预训练 `ALIKED-N16ROT` + `LightGlue`
 - `sift_lg`：白墙增强 SIFT + `SIFT-LightGlue`
 - `splg_dino`：低阈值 `SuperPoint` + `LightGlue` + DINOv3 检索
-- `romav2_dino`：`RoMa v2` 稠密匹配 + 零开销 DINOv3 ViT-L 检索（仅 `reconstruct` / `export-config`）
+- `romav2_dino`：`RoMa v2` 稠密匹配 + 零开销 DINOv3 ViT-L 检索（仅 `reconstruct` / `batch` / `serve` / `export-config`）
 
 ### 2. JSON 配置文件（`--config` / `export-config`）
 
@@ -70,21 +70,23 @@ pallax reconstruct --images imgs --workspace ws --config config.json -o mvs.max_
 
 ---
 
-## 全部 13 个子命令参考
+## 全部 15 个子命令参考
 
 | 子命令 | 说明 |
 | --- | --- |
-| `reconstruct` | 端到端三维重建（特征提取 → 匹配验证 → 稀疏 SfM → 可选稠密 MVS 与网格） |
-| `extract` | 仅执行特征提取并写入工作区 `database.db` |
-| `match` | 基于工作区 `database.db` 执行特征匹配与双视图几何验证 |
-| `sfm` | 基于工作区 `database.db` 运行稀疏 SfM（`incremental` / `global` / `hierarchical`） |
+| `reconstruct` | 端到端三维重建（特征提取 → 匹配验证 → 稀疏 SfM → 可选稠密 MVS 与网格；支持 `--worker SOCK` 零 JAX 客户端） |
+| `batch` | 在单次预热 GPU 进程内连续重建多个场景（`--manifest jobs.json` 或 `--scenes-dir DIR --output-dir DIR`） |
+| `serve` | 常驻暖 GPU Worker 服务（Unix Socket `--socket PATH` 或 `--stdio` JSONL，另支持 `--ping` / `--shutdown`） |
+| `extract` | 仅执行特征提取并写入工作区 `database.db`（支持 `--worker SOCK`） |
+| `match` | 基于工作区 `database.db` 执行特征匹配与双视图几何验证（支持 `--worker SOCK`） |
+| `sfm` | 基于工作区 `database.db` 运行稀疏 SfM（`incremental` / `global` / `hierarchical`，支持 `--worker SOCK`） |
 | `ba` | 对已有稀疏模型执行独立 GPU 光束法平差（Ceres / CASPAR） |
-| `dense` | 基于已有稀疏模型执行去畸变、PatchMatch MVS、立体融合与可选网格化 |
+| `dense` | 基于已有稀疏模型执行去畸变、PatchMatch MVS、立体融合与可选网格化（支持 `--worker SOCK`） |
 | `mesh` | 从 PLY 点云独立执行 Screened Poisson 或 Delaunay 表面网格重建 |
 | `model` | 稀疏模型工具集（`analyze` / `convert` / `compare` / `merge` / `orient` / `filter` / `color` / `synthetic`） |
 | `export-config` | 导出解析后的 `PipelineConfig` JSON（不初始化 JAX/XLA） |
 | `export-aot` | 预编译并导出 `.jaxaot` StableHLO 内核缓存包 |
-| `info` | 打印 JSON 格式的运行时设备与加速后端能力 |
+| `info` | 打印 JSON 格式的运行时设备、内核后端与可执行磁盘缓存状态 |
 | `version` | 打印 `Pallax` 版本信息 |
 | `help` | 显示命令行总帮助 |
 
@@ -105,8 +107,34 @@ pallax reconstruct \
   --masks /path/to/masks \           # 可选前景/特征掩码目录
   --single-camera-per-folder \       # 按子目录共享内参
   --aot-cache ~/.cache/pallax_aot \  # 可选 .jaxaot 缓存目录
+  --worker /tmp/pallax.sock \        # 可选：直连常驻 pallax serve（零 JAX 导入，~1s 端到端）
   --save-config ws/config.json \     # 保存最终生效的 JSON 配置
   -o sfm.shared_camera=true
+```
+
+### 多场景批处理与常驻 Worker：`batch` / `serve`
+
+```bash
+# 1. 在单个暖 GPU 进程内连续处理多场景目录或 JSON 清单（第 2 个场景起 ~0.85s/场景）
+pallax batch \
+  --scenes-dir /data/scenes \
+  --output-dir /data/outputs \
+  --mapper global --mesher poisson --dense \
+  --continue-on-error --report /data/outputs/batch_report.json
+
+# 或使用 JSON manifest（支持按场景自定义 mapper / mesher / preset / overrides）
+pallax batch --manifest jobs.json --report batch_report.json
+
+# 2. 启动常驻暖 GPU Worker（支持 --warmup-images 预热指定分辨率，或 --stdio JSONL 管道模式）
+pallax serve \
+  --socket /tmp/pallax.sock \
+  --warmup-images /data/sample_scene/images \
+  --mapper global --mesher both --dense &
+
+# 3. 独立 Shell 通过 --worker 零 JAX 导入直连常驻 Worker（全流程 ~0.93–1.01s）
+pallax serve --socket /tmp/pallax.sock --ping
+pallax reconstruct --worker /tmp/pallax.sock --images /data/scene1/images --workspace /data/ws1
+pallax serve --socket /tmp/pallax.sock --shutdown
 ```
 
 ### 分阶段运行：`extract` / `match` / `sfm` / `dense`

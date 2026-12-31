@@ -32,6 +32,8 @@ PALLAX_VERSION = __version__
 
 ALL_SUBCOMMANDS: Tuple[str, ...] = (
     "reconstruct",
+    "batch",
+    "serve",
     "extract",
     "match",
     "sfm",
@@ -90,9 +92,41 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--masks", type=str, default=None, help="Optional mask directory")
     p.add_argument("--single-camera-per-folder", action="store_true")
     p.add_argument("--aot-cache", type=str, default=None, help="Optional .jaxaot cache directory")
+    p.add_argument("--worker", type=str, default=None, help="Unix socket of a running 'pallax serve' worker (zero-JAX client)")
     p.add_argument("--save-config", type=str, default=None, help="Save resolved PipelineConfig JSON")
     p.add_argument("-q", "--quiet", action="store_true")
     _add_config_args(p, with_preset=True)
+
+    # batch
+    pb = sub.add_parser("batch", help="Reconstruct multiple scenes in one warmed GPU process")
+    pb.add_argument("--manifest", type=str, default=None, help="JSON manifest listing scene jobs")
+    pb.add_argument("--scenes-dir", type=str, default=None, help="Directory containing per-scene subdirectories")
+    pb.add_argument("--output-dir", type=str, default=None, help="Output parent workspace directory for --scenes-dir")
+    pb.add_argument("--mapper", choices=("incremental", "global", "hierarchical"), default="incremental")
+    pb.add_argument("--mesher", choices=("poisson", "delaunay", "both", "none"), default="poisson")
+    pb.add_argument("--dense", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable dense MVS")
+    pb.add_argument("--aot-cache", type=str, default=None, help="Optional .jaxaot cache directory")
+    pb.add_argument("--worker", type=str, default=None, help="Unix socket of a running 'pallax serve' worker")
+    pb.add_argument("--continue-on-error", action="store_true", help="Continue remaining scenes if a scene fails")
+    pb.add_argument("--report", type=str, default=None, help="Optional JSON report path for batch summary")
+    pb.add_argument("-q", "--quiet", action="store_true")
+    _add_config_args(pb, with_preset=True)
+
+    # serve
+    psrv = sub.add_parser("serve", help="Run a resident warm-GPU Pallax worker over Unix socket or stdio JSONL")
+    psrv.add_argument("--socket", type=str, default=None, help="Unix domain socket path to listen on (or query)")
+    psrv.add_argument("--stdio", action="store_true", help="Serve JSONL requests over stdin/stdout instead of a Unix socket")
+    psrv.add_argument("--ping", action="store_true", help="Ping a running worker at --socket and print status JSON")
+    psrv.add_argument("--shutdown", action="store_true", help="Gracefully stop a running worker at --socket")
+    psrv.add_argument("--warmup-images", type=str, default=None, help="Optional image directory to pre-warm exact shapes on startup")
+    psrv.add_argument("--warmup-synthetic", action="store_true", help="Pre-warm JAX/GPU runtime with a tiny synthetic scene on startup")
+    psrv.add_argument("--mapper", choices=("incremental", "global", "hierarchical"), default="incremental")
+    psrv.add_argument("--mesher", choices=("poisson", "delaunay", "both", "none"), default="poisson")
+    psrv.add_argument("--dense", action=argparse.BooleanOptionalAction, default=None, help="Default dense MVS setting")
+    psrv.add_argument("--aot-cache", type=str, default=None, help="Optional .jaxaot cache directory")
+    psrv.add_argument("--max-requests", type=int, default=None, help="Exit cleanly after handling N requests")
+    psrv.add_argument("-q", "--quiet", action="store_true")
+    _add_config_args(psrv, with_preset=True)
 
     # extract / match / sfm / dense stage runners
     for stage_name, desc in (
@@ -113,6 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
             ps.add_argument("--masks", type=str, default=None, help="Optional feature mask directory")
             ps.add_argument("--single-camera-per-folder", action="store_true")
         ps.add_argument("--aot-cache", type=str, default=None)
+        ps.add_argument("--worker", type=str, default=None, help="Unix socket of a running 'pallax serve' worker (zero-JAX client)")
         ps.add_argument("-q", "--quiet", action="store_true")
         _add_config_args(
             ps,
@@ -205,6 +240,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"Pallax {PALLAX_VERSION} (Flax NNX & JAX-CUDA 3D Reconstruction Engine)")
         return 0
 
+    from pallax.cli import commands as _cmds
+
+    # Zero-JAX thin-client fast paths: dispatch directly over Unix socket without importing JAX/NumPy.
+    if cmd == "serve" and (getattr(args, "ping", False) or getattr(args, "shutdown", False)):
+        return _cmds.cmd_serve_control(args, extra)
+    if getattr(args, "worker", None):
+        return _cmds.cmd_worker_dispatch(cmd, args, extra)
+
     if cmd not in _NO_JAX_COMMANDS and cmd != "info":
         import numpy as np
 
@@ -214,10 +257,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if getattr(args, "seed", 0) > 0:
             np.random.seed(int(args.seed))
 
-    from pallax.cli import commands as _cmds
-
     if cmd == "reconstruct":
         return _cmds.cmd_reconstruct(args, extra)
+    if cmd == "batch":
+        return _cmds.cmd_batch(args, extra)
+    if cmd == "serve":
+        return _cmds.cmd_serve(args, extra)
     if cmd in ("extract", "match", "sfm", "dense"):
         return _cmds.cmd_stage(cmd, args, extra)
     if cmd == "ba":

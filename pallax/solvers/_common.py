@@ -21,6 +21,7 @@ from pallax.geometry.camera import (
 from pallax.geometry.se3 import camera_center, se3_transform
 from pallax.io.model_tools import estimate_sim3_ransac, umeyama_sim3
 from pallax.kernels.buckets import bucket_size, coarse_bucket_size, pad_array
+from pallax.kernels.compilation import pallax_jit
 from pallax.kernels.runtime import batch_project_observations, is_gpu_backend
 
 
@@ -276,7 +277,7 @@ def _extract_track_rgb_colors(
     return rgbs_final
 
 
-@jax.jit(static_argnames=("is_bc_only",))
+@pallax_jit(static_argnames=("is_bc_only",))
 def _check_reproj_inliers_jit(
     Rs: jnp.ndarray,
     ts: jnp.ndarray,
@@ -356,7 +357,7 @@ def _check_reproj_inliers_gpu(
     return np.asarray(jax.device_get(ok_j), dtype=bool)[:M]
 
 
-@jax.jit(static_argnames=("is_bc_only", "drop_bad_ray_obs"))
+@pallax_jit(static_argnames=("is_bc_only", "drop_bad_ray_obs"))
 def _eval_filter_obs_metrics_jit(
     Rs: jnp.ndarray,
     ts: jnp.ndarray,

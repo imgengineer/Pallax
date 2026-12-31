@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from functools import partial
 from typing import Any, Tuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+from pallax.kernels.compilation import pallax_jit
 
 
 def bucket_size(n: int, min_bucket: int = 32) -> int:
@@ -169,7 +170,7 @@ def sample_distinct_indices_from_key(
     return jnp.stack(cols, axis=-1)
 
 
-@partial(jax.jit, static_argnames=("k", "num_samples"))
+@pallax_jit(static_argnames=("k", "num_samples"))
 def sample_distinct_indices_batch_gpu(
     n_items_b: jnp.ndarray,
     k: int,

@@ -350,6 +350,232 @@ if _HAS_CUTE_IMPORT:
         )
 
 
+_CUTE_ELF_MAGIC = b"PLXCUTE1"
+_CUTE_CACHE_LOCK = None
+_CUTE_FFI_REGISTERED = False
+_CUTE_DISK_HOOK_INSTALLED = False
+_CUTE_CACHE_STATS = {
+    "disk_hits": 0,
+    "disk_misses": 0,
+    "disk_writes": 0,
+    "disk_errors": 0,
+}
+
+
+def _get_cute_cache_dir():
+    import os
+    from pathlib import Path
+
+    explicit = os.environ.get("PALLAX_CUTE_CACHE_DIR")
+    if explicit:
+        return Path(explicit)
+    xla_dir = os.environ.get("PALLAX_XLA_CACHE_DIR") or os.environ.get("JAX_COMPILATION_CACHE_DIR")
+    base = Path(xla_dir) if xla_dir else (Path.home() / ".cache" / "pallax_xla")
+    return base / "cute_elf_v1"
+
+
+def _is_cute_disk_cache_enabled() -> bool:
+    import os
+
+    raw = os.environ.get("PALLAX_CUTE_CACHE")
+    if raw is not None and raw.strip().lower() in ("0", "false", "off", "no"):
+        return False
+    return True
+
+
+def _cute_source_fingerprint() -> str:
+    import hashlib
+    from pathlib import Path
+
+    cute_dir = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for p in sorted(cute_dir.glob("*.py")):
+        try:
+            st = p.stat()
+            h.update(f"{p.name}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+        except OSError:
+            continue
+    return h.hexdigest()[:24]
+
+
+_CUTE_SRC_FP: Optional[str] = None
+
+
+def _get_cute_src_fp() -> str:
+    global _CUTE_SRC_FP
+    if _CUTE_SRC_FP is None:
+        _CUTE_SRC_FP = _cute_source_fingerprint()
+    return _CUTE_SRC_FP
+
+
+def ensure_cute_ffi_registered() -> bool:
+    """Register the ``cutlass.jax`` FFI handler once without compiling any smoke kernel."""
+    global _CUTE_FFI_REGISTERED
+    if _CUTE_FFI_REGISTERED:
+        return True
+    if not _HAS_CUTE_IMPORT or cjax is None:
+        return False
+    try:
+        if not cjax.is_ffi_registered():
+            cjax.register_ffi()
+        _CUTE_FFI_REGISTERED = True
+        return True
+    except Exception:
+        return False
+
+
+def _install_cute_elf_disk_cache() -> None:
+    """Wrap ``cutlass.jax.compile.get_or_compile_kernel`` with a persistent disk ELF cache."""
+    global _CUTE_DISK_HOOK_INSTALLED
+    if _CUTE_DISK_HOOK_INSTALLED or not _HAS_CUTE_IMPORT or cjax is None:
+        return
+    try:
+        import hashlib
+        import os
+        import pickle
+        import threading
+        import cutlass.jax.compile as cjc
+
+        call_mod = __import__(cjax.cutlass_call.__module__, fromlist=["*"])
+        orig_fn = cjc.get_or_compile_kernel
+        lock = threading.Lock()
+
+        def _spec_digest(spec, compile_key) -> str:
+            cc = get_gpu_compute_capability()
+            try:
+                dev_kind = str(getattr(jax.devices()[0], "device_kind", ""))
+            except Exception:
+                dev_kind = ""
+            env_flags = tuple(
+                (k, os.environ.get(k, ""))
+                for k in (
+                    "CUTE_DSL_ARCH",
+                    "CUTE_DSL_COMPILER_OPT",
+                    "CUTE_DSL_DEBUG",
+                    "CUTE_DSL_LINEINFO",
+                    "CUTE_DSL_ENABLE_ASSERTIONS",
+                    "CUTE_DSL_ENABLE_TVM_FFI",
+                    "CUTE_DSL_COMPILER_BACKEND",
+                )
+            )
+            in_sig = tuple(
+                (a.idx, tuple(int(d) for d in a.shape), str(a.dtype), repr(a.spec), a.memory_space)
+                for a in spec.in_args
+            )
+            out_sig = tuple(
+                (a.idx, tuple(int(d) for d in a.shape), str(a.dtype), repr(a.spec), a.memory_space)
+                for a in spec.out_args
+            )
+            payload = repr(
+                (
+                    "plx_cute_elf_v1",
+                    get_cute_dsl_version(),
+                    cc,
+                    dev_kind,
+                    compile_key,
+                    in_sig,
+                    out_sig,
+                    spec.input_output_aliases,
+                    spec.compile_options,
+                    spec.use_static_tensors,
+                    spec.kwargs,
+                    spec.ffi_call_target,
+                    spec.ffi_abi_version,
+                    spec.has_side_effect,
+                    env_flags,
+                )
+            ).encode("utf-8", errors="surrogatepass")
+            return hashlib.sha256(payload).hexdigest()
+
+        def _cached_get_or_compile_kernel(fn, spec, *, compile_key=None):
+            if compile_key is None or not _is_cute_disk_cache_enabled():
+                return orig_fn(fn, spec, compile_key=compile_key)
+
+            env_str = str(sorted(os.environ.items()))
+            mem_key = cjc.CompileCacheKey(compile_key=compile_key, spec=spec, environment=env_str)
+            cached = cjc._CUTLASS_COMPILE_CACHE.get(mem_key)
+            if cached is not None:
+                return cached
+
+            digest = _spec_digest(spec, compile_key)
+            path = _get_cute_cache_dir() / digest[:2] / f"{digest}.cutecache"
+            if path.is_file():
+                try:
+                    blob = path.read_bytes()
+                    if len(blob) < len(_CUTE_ELF_MAGIC) + 32 or not blob.startswith(_CUTE_ELF_MAGIC):
+                        raise ValueError("Invalid CuTe ELF cache header")
+                    expected = blob[len(_CUTE_ELF_MAGIC) : len(_CUTE_ELF_MAGIC) + 32]
+                    body = blob[len(_CUTE_ELF_MAGIC) + 32 :]
+                    if hashlib.sha256(body).digest() != expected:
+                        raise ValueError("Corrupt CuTe ELF cache checksum")
+                    mod_bytes, fp_bytes, ws_reqs = pickle.loads(body)
+                    if hashlib.sha256(mod_bytes).digest() != fp_bytes:
+                        raise ValueError("Corrupt CuTe ELF module digest")
+                    res = cjc.CompileResult(
+                        module=mod_bytes,
+                        fingerprint=fp_bytes,
+                        spec=spec,
+                        workspace_requirements=ws_reqs,
+                    )
+                    with cjc._compile_lock:
+                        cjc._CUTLASS_COMPILE_CACHE[mem_key] = res
+                    with lock:
+                        _CUTE_CACHE_STATS["disk_hits"] += 1
+                    return res
+                except Exception:
+                    with lock:
+                        _CUTE_CACHE_STATS["disk_errors"] += 1
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            with lock:
+                _CUTE_CACHE_STATS["disk_misses"] += 1
+            res = orig_fn(fn, spec, compile_key=compile_key)
+            try:
+                body = pickle.dumps(
+                    (res.module, res.fingerprint, res.workspace_requirements),
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
+                chk = hashlib.sha256(body).digest()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+                tmp.write_bytes(_CUTE_ELF_MAGIC + chk + body)
+                os.replace(tmp, path)
+                with lock:
+                    _CUTE_CACHE_STATS["disk_writes"] += 1
+            except Exception:
+                with lock:
+                    _CUTE_CACHE_STATS["disk_errors"] += 1
+            return res
+
+        cjc.get_or_compile_kernel = _cached_get_or_compile_kernel
+        if hasattr(call_mod, "get_or_compile_kernel"):
+            call_mod.get_or_compile_kernel = _cached_get_or_compile_kernel
+        _CUTE_DISK_HOOK_INSTALLED = True
+    except Exception:
+        pass
+
+
+def get_cute_elf_cache_stats() -> dict[str, int]:
+    """Return telemetry counters for the persistent CuTe DSL ELF object disk cache."""
+    return dict(_CUTE_CACHE_STATS)
+
+
+def _cute_probe_sentinel_path():
+    import hashlib
+
+    cc = get_gpu_compute_capability()
+    try:
+        dev_kind = str(getattr(jax.devices()[0], "device_kind", ""))
+    except Exception:
+        dev_kind = ""
+    sig = f"{get_cute_dsl_version()}|{jax.__version__}|{cc}|{dev_kind}".encode("utf-8")
+    tag = hashlib.sha256(sig).hexdigest()[:16]
+    return _get_cute_cache_dir() / f"probe_ok_{tag}.txt"
+
+
 @lru_cache(maxsize=1)
 def has_cute_dsl() -> bool:
     """Return True if running on an ``sm_80+`` NVIDIA CUDA GPU with CuTe DSL + ``cutlass.jax`` working."""
@@ -358,6 +584,11 @@ def has_cute_dsl() -> bool:
     cc = get_gpu_compute_capability()
     if cc is None or cc < (8, 0):
         return False
+    _install_cute_elf_disk_cache()
+    if _is_cute_disk_cache_enabled():
+        sentinel = _cute_probe_sentinel_path()
+        if sentinel.is_file() and ensure_cute_ffi_registered():
+            return True
     try:
         with jax.ensure_compile_time_eval():
             out = jax.jit(
@@ -366,9 +597,17 @@ def has_cute_dsl() -> bool:
                     output_shape_dtype=jax.ShapeDtypeStruct((32,), jnp.float32),
                     use_static_tensors=True,
                     allow_cuda_graph=True,
+                    compile_key=("pallax_cute_smoke_v1", _get_cute_src_fp()),
                 )
             )(jnp.zeros((32,), dtype=jnp.float32))
             _ = float(out[0])
+        if _is_cute_disk_cache_enabled():
+            try:
+                sentinel = _cute_probe_sentinel_path()
+                sentinel.parent.mkdir(parents=True, exist_ok=True)
+                sentinel.write_text("ok\n", encoding="utf-8")
+            except OSError:
+                pass
         return True
     except Exception:
         return False
@@ -381,15 +620,27 @@ def cute_call(
     vmap_method: str = "expand_dims",
     allow_cuda_graph: bool = True,
     use_static_tensors: bool = True,
+    compile_key=None,
     **static_kwargs,
 ):
-    """Thin wrapper around ``cutlass.jax.cutlass_call`` with Pallax defaults."""
+    """Thin wrapper around ``cutlass.jax.cutlass_call`` with persistent disk ELF caching."""
+    import inspect
+
+    _install_cute_elf_disk_cache()
+    if compile_key is None:
+        raw_fn = inspect.unwrap(launch_fn)
+        if getattr(raw_fn, "__closure__", None) is None:
+            mod = getattr(raw_fn, "__module__", "") or ""
+            qual = getattr(raw_fn, "__qualname__", getattr(raw_fn, "__name__", "")) or ""
+            if "<locals>" not in qual and mod.startswith("pallax."):
+                compile_key = ("pallax_cute_v1", mod, qual, _get_cute_src_fp())
     return cjax.cutlass_call(
         launch_fn,
         output_shape_dtype=output_shape_dtype,
         vmap_method=vmap_method,
         allow_cuda_graph=allow_cuda_graph,
         use_static_tensors=use_static_tensors,
+        compile_key=compile_key,
         **static_kwargs,
     )
 
@@ -405,6 +656,8 @@ __all__ = [
     "cute",
     "cute_call",
     "cutlass",
+    "ensure_cute_ffi_registered",
     "get_cute_dsl_version",
+    "get_cute_elf_cache_stats",
     "has_cute_dsl",
 ]

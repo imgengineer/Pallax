@@ -19,12 +19,15 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import functools
 import gc
+import inspect
 import io
 import os
 import threading
 from typing import Any, Callable, Iterator, Optional
 
 import jax
+
+from pallax.kernels import exec_cache as _exec_cache
 
 #: Disable XLA GPU kernel autotuning for non-GEMM / Mosaic-dominated programs.
 NO_AUTOTUNING: dict[str, Any] = {"xla_gpu_autotune_level": 0}
@@ -203,8 +206,27 @@ def _contains_tracer(obj: Any) -> bool:
     return any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(obj))
 
 
+def _canonical_static_item(val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, float, str, bytes)):
+        return (type(val).__name__, val)
+    if isinstance(val, tuple):
+        return ("tuple", tuple(_canonical_static_item(x) for x in val))
+    if isinstance(val, frozenset):
+        return ("frozenset", frozenset(_canonical_static_item(x) for x in val))
+    return None
+
+
+def _is_canonical_static_value(val: Any) -> bool:
+    """Return True if ``val`` can be hashed deterministically into a cross-process disk key."""
+    if val is None or isinstance(val, (bool, int, float, str, bytes)):
+        return True
+    if isinstance(val, (tuple, frozenset)):
+        return all(_is_canonical_static_value(x) for x in val)
+    return False
+
+
 class _PallaxJit:
-    """Lazy-GPU-option, GC-paused wrapper around ``jax.jit`` preserving ``._fun``/``.lower``/``.trace``."""
+    """Lazy-GPU-option, GC-paused, disk-executable-cached wrapper around ``jax.jit``."""
 
     def __init__(
         self,
@@ -212,6 +234,7 @@ class _PallaxJit:
         *,
         autotune: bool = False,
         concurrent: bool = False,
+        disk_cache: bool | str = True,
         jit_kwargs: dict[str, Any],
     ) -> None:
         functools.update_wrapper(self, fn)
@@ -223,6 +246,132 @@ class _PallaxJit:
         self._nested_jitted: Any = None
         self._lock = threading.Lock()
         self._warm_called = False
+        self._exec_mem_cache: dict[Any, Any] = {}
+
+        # Determine if function is safe for cross-process compiled-executable disk caching.
+        # Closures or local lambdas can capture mutable state, so only cache top-level
+        # pure functions in ``pallax.*`` (or explicitly marked stateless decorators, or
+        # ``disk_cache="force"`` for tests).
+        raw_fn = inspect.unwrap(fn) if getattr(fn, "_pallax_exec_cache_safe", False) else fn
+        mod_name = getattr(raw_fn, "__module__", "") or ""
+        qual_name = getattr(raw_fn, "__qualname__", getattr(raw_fn, "__name__", "")) or ""
+        is_closure = getattr(raw_fn, "__closure__", None) is not None or "<locals>" in qual_name
+        self._fn_id = f"{mod_name}.{qual_name}"
+        if disk_cache == "force":
+            self._disk_cache_eligible = not is_closure
+        elif disk_cache is False:
+            self._disk_cache_eligible = False
+        else:
+            self._disk_cache_eligible = (not is_closure) and mod_name.startswith("pallax.")
+
+        # Precompute static argument indices/names from signature for fast O(1) partitioning.
+        self._static_argnums: frozenset[int] = frozenset()
+        self._static_argnames: frozenset[str] = frozenset()
+        self._param_names: tuple[str, ...] = ()
+        self._param_defaults: dict[str, Any] = {}
+        self._name_to_pos: dict[str, int] = {}
+        self._has_varargs = False
+        self._donate_repr = ""
+        self._compiler_opts_repr = ""
+        if self._disk_cache_eligible:
+            raw_snums = self._jit_kwargs.get("static_argnums")
+            if isinstance(raw_snums, int):
+                self._static_argnums = frozenset({raw_snums})
+            elif raw_snums is not None:
+                self._static_argnums = frozenset(int(i) for i in raw_snums)
+            raw_snames = self._jit_kwargs.get("static_argnames")
+            if isinstance(raw_snames, str):
+                self._static_argnames = frozenset({raw_snames})
+            elif raw_snames is not None:
+                self._static_argnames = frozenset(str(n) for n in raw_snames)
+            try:
+                sig = inspect.signature(raw_fn)
+                pnames: list[str] = []
+                for idx, (pname, param) in enumerate(sig.parameters.items()):
+                    if param.kind in (
+                        inspect.Parameter.VAR_POSITIONAL,
+                        inspect.Parameter.VAR_KEYWORD,
+                    ):
+                        self._has_varargs = True
+                        break
+                    pnames.append(pname)
+                    if param.kind in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    ):
+                        self._name_to_pos[pname] = idx
+                    if param.default is not inspect.Parameter.empty:
+                        self._param_defaults[pname] = param.default
+                self._param_names = tuple(pnames)
+                if self._has_varargs:
+                    self._disk_cache_eligible = False
+            except Exception:
+                self._disk_cache_eligible = False
+            self._donate_repr = repr(
+                (
+                    self._jit_kwargs.get("donate_argnums"),
+                    self._jit_kwargs.get("donate_argnames"),
+                    self._jit_kwargs.get("in_shardings"),
+                    self._jit_kwargs.get("out_shardings"),
+                )
+            )
+            self._compiler_opts_repr = repr(
+                (self._autotune, self._concurrent, self._jit_kwargs.get("compiler_options"))
+            )
+
+    def _partition_static_dynamic(
+        self, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> Optional[tuple[tuple[Any, ...], tuple[Any, ...], dict[str, Any]]]:
+        """Split ``(args, kwargs)`` into canonical ``(static_key, dyn_args, dyn_kwargs)``."""
+        static_pos = set(self._static_argnums)
+        for sname in self._static_argnames:
+            pos = self._name_to_pos.get(sname)
+            if pos is not None:
+                static_pos.add(pos)
+
+        static_items: list[tuple[str, Any]] = []
+        dyn_args_list: list[Any] = []
+        for idx, val in enumerate(args):
+            if idx in static_pos:
+                if not _is_canonical_static_value(val):
+                    return None
+                pname = self._param_names[idx] if idx < len(self._param_names) else f"#{idx}"
+                static_items.append((pname, _canonical_static_item(val)))
+            else:
+                dyn_args_list.append(val)
+
+        dyn_kwargs: dict[str, Any] = {}
+        seen_static = {k for k, _ in static_items}
+        for k, v in kwargs.items():
+            pos = self._name_to_pos.get(k)
+            if k in self._static_argnames or (pos is not None and pos in self._static_argnums):
+                if not _is_canonical_static_value(v):
+                    return None
+                static_items.append((k, _canonical_static_item(v)))
+                seen_static.add(k)
+            else:
+                dyn_kwargs[k] = v
+
+        # Include default values of omitted static parameters so ``f(x)`` and ``f(x, flag=default)`` share one key.
+        for sname in sorted(self._static_argnames):
+            if sname not in seen_static and sname in self._param_defaults:
+                dval = self._param_defaults[sname]
+                if not _is_canonical_static_value(dval):
+                    return None
+                static_items.append((sname, _canonical_static_item(dval)))
+                seen_static.add(sname)
+        for pos in sorted(self._static_argnums):
+            if pos < len(self._param_names):
+                pname = self._param_names[pos]
+                if pname not in seen_static and pname in self._param_defaults:
+                    dval = self._param_defaults[pname]
+                    if not _is_canonical_static_value(dval):
+                        return None
+                    static_items.append((pname, _canonical_static_item(dval)))
+                    seen_static.add(pname)
+
+        static_items.sort(key=lambda kv: kv[0])
+        return tuple(static_items), tuple(dyn_args_list), dyn_kwargs
 
     def _get_jitted(self) -> Any:
         j = self._jitted
@@ -267,13 +416,14 @@ class _PallaxJit:
             self._jitted.clear_cache()
         if self._nested_jitted is not None and hasattr(self._nested_jitted, "clear_cache"):
             self._nested_jitted.clear_cache()
+        self._exec_mem_cache.clear()
         self._warm_called = False
 
     def _clear_cache(self) -> None:
         self.clear_cache()
 
     def _cache_size(self) -> int:
-        total = 0
+        total = len(self._exec_mem_cache)
         if self._jitted is not None and hasattr(self._jitted, "_cache_size"):
             total += int(self._jitted._cache_size())
         if self._nested_jitted is not None and hasattr(self._nested_jitted, "_cache_size"):
@@ -281,11 +431,77 @@ class _PallaxJit:
         return total
 
     def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
         return getattr(self._get_jitted(), name)
+
+    def _call_with_exec_cache(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        if (
+            self._jit_kwargs.get("in_shardings") is not None
+            or self._jit_kwargs.get("out_shardings") is not None
+        ):
+            return None
+        part = self._partition_static_dynamic(args, kwargs)
+        if part is None:
+            return None
+        static_key, dyn_args, dyn_kwargs = part
+        dyn_leaves, dyn_treedef = jax.tree_util.tree_flatten((dyn_args, dyn_kwargs))
+        try:
+            _get_aval = getattr(jax, "typeof", None) or getattr(jax.core, "shaped_abstractify", None)
+            if _get_aval is None:
+                return None
+            avals: list[tuple[tuple[int, ...], str, bool]] = []
+            for leaf in dyn_leaves:
+                sh = getattr(leaf, "sharding", None)
+                if sh is not None and len(getattr(sh, "device_set", ())) > 1:
+                    return None
+                av = _get_aval(leaf)
+                avals.append(
+                    (tuple(int(d) for d in av.shape), str(av.dtype), bool(getattr(av, "weak_type", False)))
+                )
+            dyn_avals = tuple(avals)
+        except Exception:
+            return None
+
+        rt_sig = _exec_cache.get_runtime_env_signature()
+        backend = str(rt_sig[3])
+        mem_key = (rt_sig, static_key, dyn_treedef, dyn_avals)
+        exe = self._exec_mem_cache.get(mem_key)
+        if exe is not None:
+            _exec_cache.record_mem_hit()
+            return (exe(*dyn_args, **dyn_kwargs),)
+
+        disk_key = _exec_cache.build_exec_cache_key(
+            fn_id=self._fn_id,
+            compiler_options_repr=self._compiler_opts_repr,
+            donate_repr=self._donate_repr,
+            runtime_sig=rt_sig,
+            static_key=static_key,
+            dyn_treedef_repr=str(dyn_treedef),
+            dyn_avals=dyn_avals,
+        )
+        exe = _exec_cache.load_cached_executable(disk_key, backend=backend)
+        if exe is not None:
+            self._exec_mem_cache[mem_key] = exe
+            self._warm_called = True
+            return (exe(*dyn_args, **dyn_kwargs),)
+
+        # Disk miss: lower + compile once, persist compiled executable to disk, and execute.
+        j = self._get_jitted()
+        with paused_gc():
+            compiled = j.lower(*args, **kwargs).compile()
+        _exec_cache.save_cached_executable(disk_key, compiled, backend=backend)
+        self._exec_mem_cache[mem_key] = compiled
+        self._warm_called = True
+        return (compiled(*dyn_args, **dyn_kwargs),)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if _contains_tracer(args) or (kwargs and _contains_tracer(kwargs)):
             return self._get_nested_jitted()(*args, **kwargs)
+        if self._disk_cache_eligible and _exec_cache.is_exec_cache_enabled():
+            wrapped = self._call_with_exec_cache(args, kwargs)
+            if wrapped is not None:
+                return wrapped[0]
         j = self._jitted
         if self._warm_called and j is not None:
             return j(*args, **kwargs)
@@ -301,9 +517,10 @@ def pallax_jit(
     *,
     autotune: bool = False,
     concurrent: bool = False,
+    disk_cache: bool | str = True,
     **jit_kwargs: Any,
 ) -> Any:
-    """Drop-in ``jax.jit`` applying ``NO_AUTOTUNING`` on GPU and ``paused_gc`` on cold trace.
+    """Drop-in ``jax.jit`` applying ``NO_AUTOTUNING`` on GPU, ``paused_gc``, and disk exec caching.
 
     Set ``autotune=True`` for cuBLAS/GEMM-heavy functions (e.g., dense descriptor matching or
     neural network forward passes) that benefit from XLA GPU autotuning.
@@ -313,9 +530,16 @@ def pallax_jit(
             pallax_jit,
             autotune=autotune,
             concurrent=concurrent,
+            disk_cache=disk_cache,
             **jit_kwargs,
         )
-    return _PallaxJit(fn, autotune=autotune, concurrent=concurrent, jit_kwargs=jit_kwargs)
+    return _PallaxJit(
+        fn,
+        autotune=autotune,
+        concurrent=concurrent,
+        disk_cache=disk_cache,
+        jit_kwargs=jit_kwargs,
+    )
 
 
 __all__ = [

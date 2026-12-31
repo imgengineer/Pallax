@@ -38,6 +38,7 @@ def _with_highest_matmul_precision(fn):
         with jax.default_matmul_precision("highest"):
             return fn(*args, **kwargs)
 
+    _wrapped._pallax_exec_cache_safe = True
     return _wrapped
 
 

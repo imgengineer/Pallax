@@ -12,6 +12,7 @@ import numpy as np
 
 from pallax.geometry.camera import project_cam_points, project_cam_points_brown_conrady
 from pallax.geometry.se3 import se3_transform
+from pallax.kernels.compilation import pallax_jit
 
 _CACHE_INITIALIZED = False
 
@@ -102,7 +103,7 @@ def configure_jax_runtime(
     return target
 
 
-@jax.jit
+@pallax_jit
 def _batch_project_obs_gpu(
     Rs: jnp.ndarray,
     ts: jnp.ndarray,
@@ -117,7 +118,7 @@ def _batch_project_obs_gpu(
     return proj, pts_cam[:, 2]
 
 
-@jax.jit
+@pallax_jit
 def _batch_project_obs_bc_gpu(
     Rs: jnp.ndarray,
     ts: jnp.ndarray,

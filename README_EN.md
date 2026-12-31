@@ -90,9 +90,14 @@ pallax extract --images /path/to/images --workspace ws --config config.json
 pallax match   --images /path/to/images --workspace ws --config config.json
 pallax sfm     --images /path/to/images --workspace ws --config config.json --mapper global
 pallax dense   --images /path/to/images --workspace ws --config config.json --mesher poisson
+
+# Multi-scene batch & resident warm-GPU worker (zero-JAX client: ~0.93–1.01 s/scene on A100)
+pallax batch --scenes-dir /data/scenes --output-dir /data/outputs --mapper global --dense
+pallax serve --socket /tmp/pallax.sock --warmup-images /data/sample/images --mapper global --dense &
+pallax reconstruct --worker /tmp/pallax.sock --images /data/scene1/images --workspace /data/ws1
 ```
 
-All 13 CLI subcommands: `reconstruct`, `extract`, `match`, `sfm`, `ba`, `dense`, `mesh`, `model` (`analyze`, `convert`, `compare`, `merge`, `orient`, `filter`, `color`, `synthetic`), `export-config`, `export-aot`, `info`, `version`, `help` (see [CLI Reference](docs/en/cli.md)).
+All 15 CLI subcommands: `reconstruct`, `batch`, `serve`, `extract`, `match`, `sfm`, `ba`, `dense`, `mesh`, `model` (`analyze`, `convert`, `compare`, `merge`, `orient`, `filter`, `color`, `synthetic`), `export-config`, `export-aot`, `info`, `version`, `help` (see [CLI Reference](docs/en/cli.md)).
 
 ### 2. Pure In-Memory Functional Python API
 
@@ -118,7 +123,7 @@ out = pallax.reconstruct(
 print(out.reconstruction.summary())
 ```
 
-For COLMAP workspace / `database.db` interoperability, call `pallax.run_colmap_pipeline(...)`, or compose stages directly with `extract_features` → `match_features` → `verify_two_view` → `reconstruct_sparse` → `bundle_adjust` → `reconstruct_dense` → `reconstruct_mesh` (see [Python API](docs/en/python_api.md)).
+For COLMAP workspace / `database.db` interoperability, call `pallax.run_colmap_pipeline(...)`, reuse a warm session via `pallax.PallaxWorker` / `pallax.reconstruct_batch(...)`, or compose stages directly with `extract_features` → `match_features` → `verify_two_view` → `reconstruct_sparse` → `bundle_adjust` → `reconstruct_dense` → `reconstruct_mesh` (see [Python API](docs/en/python_api.md)).
 
 ---
 
@@ -134,31 +139,31 @@ For COLMAP workspace / `database.db` interoperability, call `pallax.run_colmap_p
 | **Incremental, Global & Hierarchical SfM / Rigs** | [`pallax/solvers/sfm/`](pallax/solvers/sfm/), [`pallax/solvers/global_sfm/`](pallax/solvers/global_sfm/), [`pallax/solvers/hierarchical.py`](pallax/solvers/hierarchical.py), [`pallax/solvers/rig.py`](pallax/solvers/rig.py) | Multi-model incremental SfM, GPS/ENU metric pose priors, spectral-cut hierarchical SfM, paper-exact **GLOMAP Global SfM** (MST + smooth L1 / Geman–McClure rotation averaging + joint camera/point positioning + zero-overlap multi-camera rigs) |
 | **Bundle Adjustment (`ceres` & `caspar`)** | [`pallax/solvers/bundle_adjustment/`](pallax/solvers/bundle_adjustment/) | Sparse block Schur-Complement LM across all 12 camera models (Cholesky / Block-Jacobi PCG / matrix-free `jax.jvp`/`jax.vjp` Schur-PCG), COLMAP 4.2 `caspar` GPU PCG backend, pose-prior BA, and rig BA |
 | **Undistortion, PatchMatch MVS & Meshing** | [`pallax/geometry/undistort.py`](pallax/geometry/undistort.py), [`pallax/dense/mvs/`](pallax/dense/mvs/), [`pallax/dense/fusion.py`](pallax/dense/fusion.py), [`pallax/dense/meshing.py`](pallax/dense/meshing.py) | All-12-model GPU undistortion & epipolar rectification; FP16-texture coarse-to-fine PatchMatch MVS; cross-view deduplicated stereo fusion (`DiskLRUArrayCache`, masks, 3D bounding box); JAX 3D cuFFT Screened Poisson & 3D Delaunay meshing |
-| **Mosaic GPU / CuTe DSL, AOT & Multi-GPU** | [`pallax/kernels/`](pallax/kernels/) | Dual custom GPU backends: `plgpu.kernel` (`sm_75`–`sm_120`) and **NVIDIA CuTe DSL** (`pallax/kernels/cute/`, `sm_80+`, switchable via `PALLAX_KERNEL_BACKEND=cute`); `jax.export` `.jaxaot` AOT precompilation, 4× shape bucketing, and `jax.sharding` multi-GPU SPMD |
+| **Dual GPU Backends, Exec Cache & Worker** | [`pallax/kernels/`](pallax/kernels/), [`pallax/worker.py`](pallax/worker.py) | Full 18-kernel `plgpu.kernel` (`sm_75`–`sm_120`) + **NVIDIA CuTe DSL** (`sm_80+`); zero-trace persistent executable disk cache (`exec_v1`) + CuTe ELF cache (`cute_elf_v1`), `PallaxWorker` / `PallaxServer`, 4× bucketing & multi-GPU SPMD |
 | **COLMAP 4.2.1 Interop & DataLoader** | [`pallax/io/`](pallax/io/), [`pallax/data/`](pallax/data/) | 11-table SQLite `database.db`, BIN/TXT sparse models, `PLY`/`NVM`/`BUNDLER`/`VRML`/`CAM` exporters, synthetic dataset generator, EXIF/GPS parser, and Google Grain + OpenCV prefetched image decoding |
 
 ---
 
 ## Verified NVIDIA A100 80GB Benchmarks
 
-End-to-end throughput benchmarks below were measured back-to-back in isolated subprocesses on the same idle **NVIDIA A100 80GB PCIe (`sm_80`, CUDA 13.5, `jax[cuda13]==0.12.2`, `nvidia-cutlass-dsl==4.9.1`)** head-to-head against official **COLMAP 4.2.1 CUDA (`pycolmap-cuda12==4.2.1`, CUDA enabled for SIFT, matching, and PatchMatch MVS)** (see [`benchmarks/`](benchmarks/README.md) and per-kernel microbenchmarks in [Performance & Benchmarks](docs/en/performance.md)).
+End-to-end throughput benchmarks below were measured back-to-back in isolated subprocesses on the same idle **NVIDIA A100 80GB PCIe (`sm_80`, CUDA 13.5, `jax[cuda13]==0.12.2`, `nvidia-cutlass-dsl==4.9.1`)** head-to-head against official **COLMAP 4.2.1 CUDA (`pycolmap-cuda12==4.2.1`, CUDA enabled for SIFT, matching, and PatchMatch MVS)** (see [`benchmarks/`](benchmarks/README.md) and full startup/deployment modes + per-kernel microbenchmarks in [Performance & Benchmarks](docs/en/performance.md)).
 
 ### 1. End-to-End Per-Stage Throughput (Sceaux Castle, A100 80GB, [`benchmarks/benchmark_vs_colmap.py`](benchmarks/benchmark_vs_colmap.py))
 
-| Pipeline Stage | Pallax Warm Disk (Mosaic Inc / Glob) | Pallax Steady Mosaic (Inc / Glob+Both) | Pallax Steady CuTe (Inc / Glob+Both) | Official COLMAP 4.2.1 CUDA (A100, 3-run med) | A100 Steady vs COLMAP |
+| Pipeline Stage | Pallax Fresh Warm Disk (Mosaic Inc / Glob) | Pallax Steady Mosaic (Inc / Glob+Both) | Pallax Steady CuTe (Inc / Glob+Both) | Official COLMAP 4.2.1 CUDA (A100, 3-run med) | A100 Steady vs COLMAP |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| **Feature Extraction (SIFT)** | 2.81 s / 2.82 s | 0.104 s / **0.103 s** *(best `0.094 s`)* | **0.103 s** / **0.103 s** *(best `0.095 s`)* | 1.068 s *(CUDA)* | **10.4× faster** |
-| **Matching + Verification (QR/Jacobi + `plgpu.mma`)** | 4.44 s / 4.51 s | 0.102 s / **0.093 s** *(best `0.088 s`)* | 0.098 s / **0.093 s** *(best `0.089 s`)* | 0.155 s *(CUDA)* | **1.67× faster** |
-| **Incremental SfM (incl. BA)** | 3.34 s / — | 0.383 s *(best `0.374 s`)* / — | **0.366 s** *(best `0.359 s`)* / — | 4.533 s *(Ceres C++)* | **12.4× faster** |
-| **Global SfM (GLOMAP)** | — / 2.16 s | — / 0.234 s *(best `0.223 s`)* | — / **0.203 s** *(best `0.203 s`)* | 3.500 s *(GLOMAP C++)* | **17.2× faster** |
-| **Image Undistortion (RGB cache + async I/O)** | 0.33 s / 0.51 s | 0.027 s / **0.024 s** *(best `0.021 s`)* | **0.024 s** / **0.024 s** | 0.770 s | **32.1× faster** |
-| **PatchMatch MVS (8×16 2D CTA 64b Quad)** | 1.85 s / 1.82 s | 0.153 s / **0.144 s** *(best `0.142 s`)* | 0.147 s / **0.144 s** | 11.769 s *(CUDA)* | **81.7× faster** |
-| **Stereo Fusion (zero-copy GPU-resident)** | 0.51 s / 0.50 s | 0.026 s / **0.025 s** | **0.025 s** / **0.025 s** | 0.490 s | **19.6× faster** |
-| **Poisson Meshing (`3D cuFFT`)** | 0.56 s / 0.53 s (+`0.21 s` Del) | 0.031 s / 0.035 s (+`0.162 s` Del) | **0.030 s** / 0.035 s (+`0.161 s` Del) | 6.871 s *(optimal `num_threads=8`)*† | **229× faster** *(`1,705×` vs default)* |
-| **Total End-to-End (Inc + Dense + Poisson)** | **13.86 s** *(cold `67.46 s`)* | **0.862 s** *(best `0.856 s`)* | **0.837 s** *(best `0.821 s`)* | **25.66 s** *(excl. mesh `18.79 s`)*† | **30.7× faster** *(warm disk `1.85×`)* |
-| **Total End-to-End (Global + Dense + Both)** | **13.08 s** *(Poisson + Del)* | **0.852 s** *(best `0.825 s`)* | **0.799 s** *(best `0.790 s`)* | **24.62 s** *(Poisson only, no Del)*† | **30.8× faster** *(warm disk `1.88×`)* |
+| **Feature Extraction (SIFT)** | 0.896 s / 0.903 s | 0.104 s / **0.103 s** *(best `0.094 s`)* | **0.103 s** / **0.103 s** *(best `0.095 s`)* | 1.068 s *(CUDA)* | **10.4× faster** |
+| **Matching + Verification (QR/Jacobi + `plgpu.mma`)** | 0.480 s / 0.485 s | 0.102 s / **0.093 s** *(best `0.088 s`)* | 0.098 s / **0.093 s** *(best `0.089 s`)* | 0.155 s *(CUDA)* | **1.67× faster** |
+| **Incremental SfM (incl. BA)** | 0.649 s / — | 0.383 s *(best `0.374 s`)* / — | **0.366 s** *(best `0.359 s`)* / — | 4.533 s *(Ceres C++)* | **12.4× faster** |
+| **Global SfM (GLOMAP)** | — / 0.445 s | — / 0.234 s *(best `0.223 s`)* | — / **0.203 s** *(best `0.203 s`)* | 3.500 s *(GLOMAP C++)* | **17.2× faster** |
+| **Image Undistortion (RGB cache + async I/O)** | 0.051 s / 0.046 s | 0.027 s / **0.024 s** *(best `0.021 s`)* | **0.024 s** / **0.024 s** | 0.770 s | **32.1× faster** |
+| **PatchMatch MVS (8×16 2D CTA 64b Quad)** | 0.327 s / 0.321 s | 0.153 s / **0.144 s** *(best `0.142 s`)* | 0.147 s / **0.144 s** | 11.769 s *(CUDA)* | **81.7× faster** |
+| **Stereo Fusion (zero-copy GPU-resident)** | 0.082 s / 0.083 s | 0.026 s / **0.025 s** | **0.025 s** / **0.025 s** | 0.490 s | **19.6× faster** |
+| **Poisson Meshing (`3D cuFFT`)** | 0.102 s / 0.116 s (+`0.105 s` Del) | 0.031 s / 0.035 s (+`0.162 s` Del) | **0.030 s** / 0.035 s (+`0.161 s` Del) | 6.871 s *(optimal `num_threads=8`)*† | **229× faster** *(`1,705×` vs default)* |
+| **Total End-to-End (Inc + Dense + Poisson)** | **3.15 s** *(shell wall `4.49 s`, CuTe `3.66 s`)* | **0.862 s** *(best `0.856 s`)* | **0.837 s** *(best `0.821 s`)* | **25.66 s** *(excl. mesh `18.79 s`)*† | **30.7× faster** *(warm disk `8.15×` / wall `5.71×`)* |
+| **Total End-to-End (Global + Dense + Both)** | **3.14 s** *(shell wall `4.48 s`, CuTe `3.48 s`)* | **0.852 s** *(best `0.825 s`)* | **0.799 s** *(best `0.790 s`)* | **24.62 s** *(Poisson only, no Del)*† | **30.8× faster** *(warm disk `7.84×` / wall `5.50×`)* |
 
-> **† Fairness note**: On this 64-core server, Official COLMAP's default `PoissonMeshingOptions(num_threads=-1)` regresses to `51.16 s` (`70.17 s` Inc / `69.12 s` Global total) due to OpenMP thread oversubscription. Above we report COLMAP's swept optimal `num_threads=8` (`6.871 s`) as a fair baseline (against default `num_threads=-1`, steady-state Pallax is **83.8×–86.5× faster** and warm-disk is **5.06×–5.28× faster**; excluding meshing completely, steady-state Pallax is still **23×–29× faster**).
+> **† Fairness & Startup-Included Note**: On this 64-core server, Official COLMAP's default `PoissonMeshingOptions(num_threads=-1)` regresses to `51.16 s` (`70.17 s` Inc / `69.12 s` Global total) due to OpenMP oversubscription; above we report COLMAP's swept optimal `num_threads=8` (`6.871 s`) as a fair baseline. Even **including full startup/warmup wall-clock**: fresh warm-disk shell wall-clock is **`4.48–5.00 s`** (**5.1×–5.7× faster**, or **`3.84 s`** with `XLA_PYTHON_CLIENT_PREALLOCATE=false`); 5-scene `pallax batch` completes in **`9.43–9.54 s`** (**`1.89 s/scene`** amortized, **13.5× faster**); and resident `pallax serve` + `--worker` fresh CLI invocations finish in **`0.93–1.01 s`** (**25×–26× faster**).
 
 ### 2. Multi-Dataset Quantitative Accuracy ([`benchmarks/benchmark_accuracy_multi_dataset.py`](benchmarks/benchmark_accuracy_multi_dataset.py))
 

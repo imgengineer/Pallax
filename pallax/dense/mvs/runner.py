@@ -14,6 +14,7 @@ import numpy as np
 
 from pallax.config import MVSConfig
 from pallax.geometry.undistort import UndistortedView
+from pallax.kernels.compilation import pallax_jit
 
 from .io import DenseViewEstimate, DiskLRUArrayCache, load_view_mask
 from .kernels import (
@@ -26,7 +27,10 @@ from .kernels import (
     _prepare_mvs_gray_bank_gpu,
 )
 
-_make_prng_keys_batch = jax.jit(jax.vmap(jax.random.key))
+
+@pallax_jit
+def _make_prng_keys_batch(seeds: jnp.ndarray) -> jnp.ndarray:
+    return jax.vmap(jax.random.key)(seeds)
 
 
 def _resolve_view_masks(

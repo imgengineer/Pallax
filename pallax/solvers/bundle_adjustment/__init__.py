@@ -26,6 +26,7 @@ from pallax.kernels.buckets import (
     dummy_spread,
     pad_array,
 )
+from pallax.kernels.compilation import pallax_jit
 from pallax.kernels.runtime import is_gpu_backend
 from pallax.geometry.camera import FAMILY_SLOT, UNIFIED_DIM, Camera, project_cam_points
 from pallax.geometry.se3 import se3_transform
@@ -65,7 +66,7 @@ _RIG_CHOLESKY_MAX_FRAMES = 64
 _RIG_CHOLESKY_MAX_WT_BYTES = 128 * 1024 * 1024
 
 
-@jax.jit(static_argnames=("is_brown_conrady",))
+@pallax_jit(static_argnames=("is_brown_conrady",))
 def _eval_obs_reproj_errors_jit(
     Rs: jnp.ndarray,
     ts: jnp.ndarray,

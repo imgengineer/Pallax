@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from pallax.kernels.buckets import bucket_size, coarse_bucket_size
+from pallax.kernels.compilation import pallax_jit
 from pallax.geometry.camera import (
     FAMILY_SLOT,
     intrinsics_matrix,
@@ -55,7 +56,7 @@ def _ransac_required_iters(
     return min(max(req, 1), max_iters)
 
 
-@jax.jit
+@pallax_jit
 def _prepare_two_view_points_gpu(
     p1_raw: jnp.ndarray,
     p2_raw: jnp.ndarray,
@@ -72,7 +73,7 @@ def _prepare_two_view_points_gpu(
     return K1, K2, uv1, uv2, px1_u, px2_u
 
 
-@jax.jit
+@pallax_jit
 def _prepare_two_view_points_bc_gpu(
     p1_raw: jnp.ndarray,
     p2_raw: jnp.ndarray,
@@ -89,13 +90,28 @@ def _prepare_two_view_points_bc_gpu(
     return K1, K2, uv1, uv2, px1_u, px2_u
 
 
-_prepare_two_view_points_batch_gpu = jax.jit(
-    jax.vmap(_prepare_two_view_points_gpu, in_axes=(0, 0, 0, 0))
-)
+@pallax_jit
+def _prepare_two_view_points_batch_gpu(
+    p1_raw: jnp.ndarray,
+    p2_raw: jnp.ndarray,
+    u1_cam: jnp.ndarray,
+    u2_cam: jnp.ndarray,
+):
+    return jax.vmap(_prepare_two_view_points_gpu, in_axes=(0, 0, 0, 0))(
+        p1_raw, p2_raw, u1_cam, u2_cam
+    )
 
-_prepare_two_view_points_bc_batch_gpu = jax.jit(
-    jax.vmap(_prepare_two_view_points_bc_gpu, in_axes=(0, 0, 0, 0))
-)
+
+@pallax_jit
+def _prepare_two_view_points_bc_batch_gpu(
+    p1_raw: jnp.ndarray,
+    p2_raw: jnp.ndarray,
+    u1_cam: jnp.ndarray,
+    u2_cam: jnp.ndarray,
+):
+    return jax.vmap(_prepare_two_view_points_bc_gpu, in_axes=(0, 0, 0, 0))(
+        p1_raw, p2_raw, u1_cam, u2_cam
+    )
 
 def _partition_match_buckets(items: list) -> list[tuple[int, list]]:
     if not items:
@@ -146,9 +162,17 @@ def _recover_essential_pose_single(
     return R, t, jnp.sum(mask.astype(jnp.int32)), angle, E_use
 
 
-_recover_essential_pose_batch_gpu = jax.jit(
-    jax.vmap(_recover_essential_pose_single, in_axes=(0, 0, 0, 0, 0))
-)
+@pallax_jit
+def _recover_essential_pose_batch_gpu(
+    uv1: jnp.ndarray,
+    uv2: jnp.ndarray,
+    valid: jnp.ndarray,
+    E_in: jnp.ndarray,
+    has_E: jnp.ndarray,
+):
+    return jax.vmap(_recover_essential_pose_single, in_axes=(0, 0, 0, 0, 0))(
+        uv1, uv2, valid, E_in, has_E
+    )
 
 
 def recover_relative_poses(cameras, images, features, geometries):

@@ -11,6 +11,7 @@ import numpy as np
 
 import pallax.solvers.global_sfm as _gsfm_pkg
 from pallax.kernels.buckets import bucket_size, camera_bucket_size
+from pallax.kernels.compilation import pallax_jit
 from pallax.solvers._common import (
     _dedup_2d3d_votes,
     _eval_filter_obs_metrics_gpu,
@@ -61,12 +62,12 @@ from .tracks import (
 )
 
 
-@jax.jit
+@pallax_jit
 def _batched_multiview_triangulate(Rs_v, ts_v, uvs_v, mask_v):
     return jax.vmap(triangulate_multiview_dlt)(Rs_v, ts_v, uvs_v, mask_v)
 
 
-@jax.jit
+@pallax_jit
 def _batched_multiview_triangulate_indexed(Rs_all, ts_all, img_idx, uvs_v, mask_v):
     """Gather camera poses on-device per track observation (cuts triangulation H2D >4.3x)."""
     return jax.vmap(triangulate_multiview_dlt)(Rs_all[img_idx], ts_all[img_idx], uvs_v, mask_v)

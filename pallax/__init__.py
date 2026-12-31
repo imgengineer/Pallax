@@ -146,9 +146,12 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "sharded_patchmatch_mvs": ("pallax.kernels.distributed", "sharded_patchmatch_mvs"),
     "sharded_verify_two_view_batch": ("pallax.kernels.distributed", "sharded_verify_two_view_batch"),
     "available_kernel_backends": ("pallax.kernels.backend", "available_kernel_backends"),
+    "get_exec_cache_dir": ("pallax.kernels.exec_cache", "get_exec_cache_dir"),
+    "get_exec_cache_stats": ("pallax.kernels.exec_cache", "get_exec_cache_stats"),
     "get_kernel_backend": ("pallax.kernels.backend", "get_kernel_backend"),
     "has_cute_dsl": ("pallax.kernels.cute", "has_cute_dsl"),
     "has_mosaic_gpu": ("pallax.kernels.mosaic", "has_mosaic_gpu"),
+    "is_exec_cache_enabled": ("pallax.kernels.exec_cache", "is_exec_cache_enabled"),
     "kernel_backend": ("pallax.kernels.backend", "kernel_backend"),
     "resolve_kernel_backend": ("pallax.kernels.backend", "resolve_kernel_backend"),
     "set_kernel_backend": ("pallax.kernels.backend", "set_kernel_backend"),
@@ -159,8 +162,13 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "RigSensorRecord": ("pallax.io.database", "RigSensorRecord"),
     "cluster_reconstruction": ("pallax.io.model_tools", "cluster_reconstruction"),
     "generate_synthetic_dataset": ("pallax.io.model_tools", "generate_synthetic_dataset"),
+    "BatchJobResult": ("pallax.worker", "BatchJobResult"),
+    "PallaxServer": ("pallax.worker", "PallaxServer"),
+    "PallaxWorker": ("pallax.worker", "PallaxWorker"),
     "PipelineResult": ("pallax.pipeline", "PipelineResult"),
+    "reconstruct_batch": ("pallax.worker", "reconstruct_batch"),
     "run_colmap_pipeline": ("pallax.pipeline", "run_colmap_pipeline"),
+    "send_worker_request": ("pallax.worker", "send_worker_request"),
 }
 
 _LAZY_SUBMODULES = frozenset({
@@ -177,6 +185,7 @@ _LAZY_SUBMODULES = frozenset({
     "pipeline",
     "solvers",
     "types",
+    "worker",
 })
 
 

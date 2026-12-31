@@ -301,35 +301,49 @@ def _polish_and_verify_two_view_gpu(
     return R_out, t_out, E_out, F_out, mask_out, num_e_inliers, n_cheiral_init, n_out, med_out
 
 
-_polish_and_verify_batch_gpu = pallax_jit(
-    jax.vmap(
+@pallax_jit
+def _polish_and_verify_batch_gpu(
+    E_init, inliers_init, uv1, uv2, px1_u, px2_u, valid_mask, K1, K2, thresh_sq, huber_delta
+):
+    return jax.vmap(
         _polish_and_verify_two_view_gpu,
         in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0, None, None),
+    )(E_init, inliers_init, uv1, uv2, px1_u, px2_u, valid_mask, K1, K2, thresh_sq, huber_delta)
+
+
+@pallax_jit
+def _ransac_homography_batch_gpu(px1_u, px2_u, valid_mask, idx_batch, thresh_px):
+    return jax.vmap(_ransac_homography_gpu, in_axes=(0, 0, 0, 0, None))(
+        px1_u, px2_u, valid_mask, idx_batch, thresh_px
     )
-)
 
-_ransac_homography_batch_gpu = pallax_jit(
-    jax.vmap(
-        _ransac_homography_gpu,
-        in_axes=(0, 0, 0, 0, None),
+
+@pallax_jit
+def _ransac_essential_batch_gpu(uv1, uv2, px1_u, px2_u, valid_mask, idx_batch, K1, K2, thresh_px):
+    return jax.vmap(_ransac_essential_gpu, in_axes=(0, 0, 0, 0, 0, 0, 0, 0, None))(
+        uv1, uv2, px1_u, px2_u, valid_mask, idx_batch, K1, K2, thresh_px
     )
-)
 
-_ransac_essential_batch_gpu = pallax_jit(
-    jax.vmap(_ransac_essential_gpu, in_axes=(0, 0, 0, 0, 0, 0, 0, 0, None))
-)
 
-_ransac_essential_5pt_batch_gpu = pallax_jit(
-    jax.vmap(_ransac_essential_5pt_gpu, in_axes=(0, 0, 0, 0, 0, 0, 0, 0, None))
-)
+@pallax_jit
+def _ransac_essential_5pt_batch_gpu(uv1, uv2, px1_u, px2_u, valid_mask, idx_batch, K1, K2, thresh_px):
+    return jax.vmap(_ransac_essential_5pt_gpu, in_axes=(0, 0, 0, 0, 0, 0, 0, 0, None))(
+        uv1, uv2, px1_u, px2_u, valid_mask, idx_batch, K1, K2, thresh_px
+    )
 
-_ransac_fundamental_7pt_batch_gpu = pallax_jit(
-    jax.vmap(_ransac_fundamental_7pt_gpu, in_axes=(0, 0, 0, 0, None))
-)
 
-_lo_polish_fundamental_batch_gpu = pallax_jit(
-    jax.vmap(_lo_polish_fundamental_gpu, in_axes=(0, 0, 0, 0, 0, None))
-)
+@pallax_jit
+def _ransac_fundamental_7pt_batch_gpu(px1, px2, valid_mask, idx_batch, thresh_px):
+    return jax.vmap(_ransac_fundamental_7pt_gpu, in_axes=(0, 0, 0, 0, None))(
+        px1, px2, valid_mask, idx_batch, thresh_px
+    )
+
+
+@pallax_jit
+def _lo_polish_fundamental_batch_gpu(F_init, inliers_init, px1, px2, valid_mask, thresh_sq):
+    return jax.vmap(_lo_polish_fundamental_gpu, in_axes=(0, 0, 0, 0, 0, None))(
+        F_init, inliers_init, px1, px2, valid_mask, thresh_sq
+    )
 
 
 @pallax_jit

@@ -90,9 +90,14 @@ pallax extract --images /path/to/images --workspace ws --config config.json
 pallax match   --images /path/to/images --workspace ws --config config.json
 pallax sfm     --images /path/to/images --workspace ws --config config.json --mapper global
 pallax dense   --images /path/to/images --workspace ws --config config.json --mesher poisson
+
+# 多场景批处理 & 常驻暖 GPU Worker（零 JAX 导入客户端，A100 独立命令 ~0.93–1.01 s/场景）
+pallax batch --scenes-dir /data/scenes --output-dir /data/outputs --mapper global --dense
+pallax serve --socket /tmp/pallax.sock --warmup-images /data/sample/images --mapper global --dense &
+pallax reconstruct --worker /tmp/pallax.sock --images /data/scene1/images --workspace /data/ws1
 ```
 
-全部 13 个 CLI 子命令：`reconstruct`、`extract`、`match`、`sfm`、`ba`、`dense`、`mesh`、`model`（`analyze` / `convert` / `compare` / `merge` / `orient` / `filter` / `color` / `synthetic`）、`export-config`、`export-aot`、`info`、`version`、`help`（完整说明见 [CLI 参考](docs/cli.md)）。
+全部 15 个 CLI 子命令：`reconstruct`、`batch`、`serve`、`extract`、`match`、`sfm`、`ba`、`dense`、`mesh`、`model`（`analyze` / `convert` / `compare` / `merge` / `orient` / `filter` / `color` / `synthetic`）、`export-config`、`export-aot`、`info`、`version`、`help`（完整说明见 [CLI 参考](docs/cli.md)）。
 
 ### 2. 纯内存函数式 Python API
 
@@ -118,7 +123,7 @@ out = pallax.reconstruct(
 print(out.reconstruction.summary())
 ```
 
-如需读写 COLMAP `database.db` 与标准工作区目录，可调用 `pallax.run_colmap_pipeline(...)` 或按阶段组合 `extract_features` → `match_features` → `verify_two_view` → `reconstruct_sparse` → `bundle_adjust` → `reconstruct_dense` → `reconstruct_mesh`（详见 [Python API 文档](docs/python_api.md)）。
+如需读写 COLMAP `database.db` 与标准工作区目录，可调用 `pallax.run_colmap_pipeline(...)`、常驻复用 `pallax.PallaxWorker` / `pallax.reconstruct_batch(...)`，或按阶段组合 `extract_features` → `match_features` → `verify_two_view` → `reconstruct_sparse` → `bundle_adjust` → `reconstruct_dense` → `reconstruct_mesh`（详见 [Python API 文档](docs/python_api.md)）。
 
 ---
 
@@ -128,37 +133,37 @@ print(out.reconstruction.summary())
 | --- | --- | --- |
 | **函数式 API、配置与 PyTrees** | [`pallax/api.py`](pallax/api.py), [`pallax/config.py`](pallax/config.py), [`pallax/types.py`](pallax/types.py) | 零 SQLite 端到端函数式接口、不可变 JSON `ConfigBase`（含 5 套命名预设）、注册 JAX PyTree 状态（`FeatureSet`、`MatchSet`、`PoseState`、`SceneState`、`Sim3Transform`） |
 | **全部 12 种相机模型（ID 0–11）** | [`pallax/geometry/camera.py`](pallax/geometry/camera.py), [`pallax/geometry/se3.py`](pallax/geometry/se3.py) | `SIMPLE_PINHOLE` 至 `RAD_TAN_THIN_PRISM_FISHEYE`（16 参数）；统一 17 槽无分支投影 + `jax.jacfwd` 2×2 Newton-Raphson 去畸变；Taylor 安全 `SO(3)`/`SE(3)` 与 Shepperd 四元数 |
-| **双视图几何、自标定与 PnP** | [`pallax/geometry/two_view/`](pallax/geometry/two_view/), [`pallax/geometry/pnp.py`](pallax/geometry/pnp.py), [`pallax/geometry/triangulation.py`](pallax/geometry/triangulation.py) | 精确 GPU 5 点 Nistér `E`、7 点 `F`、8 点 `E`、4 点 `H`、3 点 Lambda-Twist `P3P`；LO-RANSAC + 5-DoF Sampson LM；多相机 Kruppa 自标定与平面相机焦距传播；批量 GPU 相对位姿恢复 |
+| **双视图几何、自标定与 PnP** | [`pallax/geometry/two_view/`](pallax/geometry/two_view/), [`pallax/geometry/pnp.py`](pallax/geometry/pnp.py), [`pallax/geometry/triangulation.py`](pallax/geometry/triangulation.py) | 精确 GPU 5 点 Nistér `E`、7 点 `F`、8 点 `E`、4 点 `H`、3 点 Lambda-Twist `P3P`；LO-RANSAC + 5-DoF Sampson LM；多相机 Kruppa 自标定与平面焦距传播；批量 GPU 相对位姿恢复 |
 | **SIFT、匹配与词汇树** | [`pallax/features/sift.py`](pallax/features/sift.py), [`pallax/features/matching.py`](pallax/features/matching.py) | 纯 GPU Lowe SIFT / RootSIFT / DSP-SIFT / 空间网格白墙预设；cuBLAS SGEMM 穷举、序列（含回环检测）、2 层分层 GPU 词汇树（`.npz` / `CVT1` / FAISS `IxFI`/`IxF2`）、空间与传递匹配及引导匹配 |
 | **Flax NNX 神经视觉模型** | [`pallax/nn/`](pallax/nn/) | 零 PyTorch 依赖的预训练 `ALIKED`、`SuperPoint`、`LightGlue`（2D-RoPE + Log-Sinkhorn OT）、`DINOv2`/`DINOv3`（12 预设、4 模式）及稠密 `RoMa v2` |
 | **增量、全局与分层 SfM / Rig** | [`pallax/solvers/sfm/`](pallax/solvers/sfm/), [`pallax/solvers/global_sfm/`](pallax/solvers/global_sfm/), [`pallax/solvers/hierarchical.py`](pallax/solvers/hierarchical.py), [`pallax/solvers/rig.py`](pallax/solvers/rig.py) | 多模型增量式 SfM、GPS/ENU 度量位姿先验、谱归一化切割分层 SfM、论文级 **GLOMAP 全局 SfM**（MST + 平滑 L1 / Geman–McClure 旋转平均 + 联合相机/三维点定位 + 零重叠多目 Rig 融合） |
 | **光束法平差（Ceres & CASPAR）** | [`pallax/solvers/bundle_adjustment/`](pallax/solvers/bundle_adjustment/) | 全 12 相机模型稀疏块 Schur-Complement LM（Cholesky / Block-Jacobi PCG / 无矩阵 `jax.jvp`/`jax.vjp` Schur-PCG）、COLMAP 4.2 `caspar` GPU PCG 后端、GPS 位姿先验 BA 与多目 Rig BA |
 | **去畸变、PatchMatch MVS 与网格** | [`pallax/geometry/undistort.py`](pallax/geometry/undistort.py), [`pallax/dense/mvs/`](pallax/dense/mvs/), [`pallax/dense/fusion.py`](pallax/dense/fusion.py), [`pallax/dense/meshing.py`](pallax/dense/meshing.py) | 全 12 模型 GPU 去畸变与极线校正；FP16 纹理粗到细 PatchMatch MVS；跨视角去重融合（`DiskLRUArrayCache`、前景掩码、3D 包围盒）；JAX 3D cuFFT Screened Poisson 与 3D Delaunay 网格 |
-| **Mosaic GPU / CuTe DSL、AOT 与多卡** | [`pallax/kernels/`](pallax/kernels/) | 双 GPU 自定义核后端：`plgpu.kernel`（`sm_75`–`sm_120`）与 **NVIDIA CuTe DSL**（`pallax/kernels/cute/`，`sm_80+`，通过 `PALLAX_KERNEL_BACKEND=cute` 切换）；`jax.export` `.jaxaot` AOT 预编译、4× 形状分桶与 `jax.sharding` 多 GPU SPMD |
+| **双 GPU 核后端、可执行缓存与常驻 Worker** | [`pallax/kernels/`](pallax/kernels/), [`pallax/worker.py`](pallax/worker.py) | `plgpu.kernel`（`sm_75`–`sm_120`）与 **NVIDIA CuTe DSL**（`sm_80+`）全 18 算子双后端；零追踪持久化可执行缓存（`exec_v1`）+ CuTe ELF 缓存（`cute_elf_v1`）、`PallaxWorker` / `PallaxServer` 常驻服务、4× 分桶与多卡 SPMD |
 | **COLMAP 4.2.1 互通与数据加载** | [`pallax/io/`](pallax/io/), [`pallax/data/`](pallax/data/) | 11 表 SQLite `database.db`、BIN/TXT 稀疏模型、`PLY`/`NVM`/`BUNDLER`/`VRML`/`CAM` 导出、合成数据集生成、EXIF/GPS 解析与 Google Grain + OpenCV 预取解码 |
 
 ---
 
 ## NVIDIA A100 80GB 实测基准
 
-以下端到端吞吐结果均在同一张空闲 **NVIDIA A100 80GB PCIe（`sm_80`，CUDA 13.5，`jax[cuda13]==0.12.2`，`nvidia-cutlass-dsl==4.9.1`）** 上通过隔离进程实测，对比对象为官方 **COLMAP 4.2.1 CUDA（`pycolmap-cuda12==4.2.1`，SIFT / 匹配 / PatchMatch MVS 全 CUDA 加速）**（复现脚本见 [`benchmarks/`](benchmarks/README.md)，全 18 个 GPU 核逐项微基准见 [性能与基准测试](docs/performance.md)）。
+以下端到端吞吐结果均在同一张空闲 **NVIDIA A100 80GB PCIe（`sm_80`，CUDA 13.5，`jax[cuda13]==0.12.2`，`nvidia-cutlass-dsl==4.9.1`）** 上通过隔离进程实测，对比对象为官方 **COLMAP 4.2.1 CUDA（`pycolmap-cuda12==4.2.1`，SIFT / 匹配 / PatchMatch MVS 全 CUDA 加速）**（复现脚本见 [`benchmarks/`](benchmarks/README.md)，全运行模式启动/预热对比与 18 核微基准见 [性能与基准测试](docs/performance.md)）。
 
 ### 1. 分阶段端到端吞吐对比（Sceaux Castle，A100 80GB，[`benchmarks/benchmark_vs_colmap.py`](benchmarks/benchmark_vs_colmap.py)）
 
-| 流水线阶段 | Pallax 热盘启动（Mosaic Inc / Glob） | Pallax 稳态 Mosaic（Inc / Glob+Both） | Pallax 稳态 CuTe（Inc / Glob+Both） | 官方 COLMAP 4.2.1 CUDA（A100，3 次中位） | A100 稳态相对官方加速 |
+| 流水线阶段 | Pallax 新进程热盘（Mosaic Inc / Glob） | Pallax 稳态 Mosaic（Inc / Glob+Both） | Pallax 稳态 CuTe（Inc / Glob+Both） | 官方 COLMAP 4.2.1 CUDA（A100，3 次中位） | A100 稳态相对官方加速 |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| **特征提取（SIFT）** | 2.81 s / 2.82 s | 0.104 s / **0.103 s** *(最快 `0.094 s`)* | **0.103 s** / **0.103 s** *(最快 `0.095 s`)* | 1.068 s *(CUDA)* | **快 10.4×** |
-| **匹配 + 几何验证（QR/Jacobi + `plgpu.mma`）** | 4.44 s / 4.51 s | 0.102 s / **0.093 s** *(最快 `0.088 s`)* | 0.098 s / **0.093 s** *(最快 `0.089 s`)* | 0.155 s *(CUDA)* | **快 1.67×** |
-| **增量式 SfM（含 BA）** | 3.34 s / — | 0.383 s *(最快 `0.374 s`)* / — | **0.366 s** *(最快 `0.359 s`)* / — | 4.533 s *(Ceres C++)* | **快 12.4×** |
-| **全局式 SfM（GLOMAP）** | — / 2.16 s | — / 0.234 s *(最快 `0.223 s`)* | — / **0.203 s** *(最快 `0.203 s`)* | 3.500 s *(GLOMAP C++)* | **快 17.2×** |
-| **图像去畸变（解码复用 + 异步导出）** | 0.33 s / 0.51 s | 0.027 s / **0.024 s** *(最快 `0.021 s`)* | **0.024 s** / **0.024 s** | 0.770 s | **快 32.1×** |
-| **PatchMatch MVS（8×16 2D CTA 64b Quad）** | 1.85 s / 1.82 s | 0.153 s / **0.144 s** *(最快 `0.142 s`)* | 0.147 s / **0.144 s** | 11.769 s *(CUDA)* | **快 81.7×** |
-| **立体融合（零拷贝 GPU 驻留）** | 0.51 s / 0.50 s | 0.026 s / **0.025 s** | **0.025 s** / **0.025 s** | 0.490 s | **快 19.6×** |
-| **Poisson 网格化（3D cuFFT）** | 0.56 s / 0.53 s (+`0.21 s` Del) | 0.031 s / 0.035 s (+`0.162 s` Del) | **0.030 s** / 0.035 s (+`0.161 s` Del) | 6.871 s *(`num_threads=8` 最优)*† | **快 229×** *(较默认 `1,705×`)* |
-| **端到端总耗时（Inc + 稠密 + Poisson）** | **13.86 s** *(冷启 `67.46 s`)* | **0.862 s** *(最快 `0.856 s`)* | **0.837 s** *(最快 `0.821 s`)* | **25.66 s** *(不含网格 `18.79 s`)*† | **快 30.7×** *(热盘 `1.85×`)* |
-| **端到端总耗时（Global + 稠密 + 双网格）** | **13.08 s** *(含 Poisson+Del)* | **0.852 s** *(最快 `0.825 s`)* | **0.799 s** *(最快 `0.790 s`)* | **24.62 s** *(仅 Poisson，不含 Del)*† | **快 30.8×** *(热盘 `1.88×`)* |
+| **特征提取（SIFT）** | 0.896 s / 0.903 s | 0.104 s / **0.103 s** *(最快 `0.094 s`)* | **0.103 s** / **0.103 s** *(最快 `0.095 s`)* | 1.068 s *(CUDA)* | **快 10.4×** |
+| **匹配 + 几何验证（QR/Jacobi + `plgpu.mma`）** | 0.480 s / 0.485 s | 0.102 s / **0.093 s** *(最快 `0.088 s`)* | 0.098 s / **0.093 s** *(最快 `0.089 s`)* | 0.155 s *(CUDA)* | **快 1.67×** |
+| **增量式 SfM（含 BA）** | 0.649 s / — | 0.383 s *(最快 `0.374 s`)* / — | **0.366 s** *(最快 `0.359 s`)* / — | 4.533 s *(Ceres C++)* | **快 12.4×** |
+| **全局式 SfM（GLOMAP）** | — / 0.445 s | — / 0.234 s *(最快 `0.223 s`)* | — / **0.203 s** *(最快 `0.203 s`)* | 3.500 s *(GLOMAP C++)* | **快 17.2×** |
+| **图像去畸变（解码复用 + 异步导出）** | 0.051 s / 0.046 s | 0.027 s / **0.024 s** *(最快 `0.021 s`)* | **0.024 s** / **0.024 s** | 0.770 s | **快 32.1×** |
+| **PatchMatch MVS（8×16 2D CTA 64b Quad）** | 0.327 s / 0.321 s | 0.153 s / **0.144 s** *(最快 `0.142 s`)* | 0.147 s / **0.144 s** | 11.769 s *(CUDA)* | **快 81.7×** |
+| **立体融合（零拷贝 GPU 驻留）** | 0.082 s / 0.083 s | 0.026 s / **0.025 s** | **0.025 s** / **0.025 s** | 0.490 s | **快 19.6×** |
+| **Poisson 网格化（3D cuFFT）** | 0.102 s / 0.116 s (+`0.105 s` Del) | 0.031 s / 0.035 s (+`0.162 s` Del) | **0.030 s** / 0.035 s (+`0.161 s` Del) | 6.871 s *(`num_threads=8` 最优)*† | **快 229×** *(较默认 `1,705×`)* |
+| **端到端总耗时（Inc + 稠密 + Poisson）** | **3.15 s** *(含导入 `4.49 s`，CuTe `3.66 s`)* | **0.862 s** *(最快 `0.856 s`)* | **0.837 s** *(最快 `0.821 s`)* | **25.66 s** *(不含网格 `18.79 s`)*† | **快 30.7×** *(热盘 `8.15×` / 含导入 `5.71×`)* |
+| **端到端总耗时（Global + 稠密 + 双网格）** | **3.14 s** *(含导入 `4.48 s`，CuTe `3.48 s`)* | **0.852 s** *(最快 `0.825 s`)* | **0.799 s** *(最快 `0.790 s`)* | **24.62 s** *(仅 Poisson，不含 Del)*† | **快 30.8×** *(热盘 `7.84×` / 含导入 `5.50×`)* |
 
-> **† 公平性说明**：在 64 核服务器上，官方 COLMAP 默认 `PoissonMeshingOptions(num_threads=-1)` 会因 OpenMP 线程竞争退化至 `51.16 s`（端到端 `70.17 s` Inc / `69.12 s` Global）；上表采用扫描后官方最优的 `num_threads=8`（`6.871 s`）作为公平基线（若对比官方默认配置，Pallax 稳态快 **83.8×–86.5×**、热盘快 **5.06×–5.28×**；即使完全扣除网格化阶段，稳态仍快 **23×–29×**）。
+> **† 公平性与启动开销说明**：在 64 核服务器上，官方 COLMAP 默认 `PoissonMeshingOptions(num_threads=-1)` 会因 OpenMP 线程竞争退化至 `51.16 s`（端到端 `70.17 s` Inc / `69.12 s` Global）；上表采用扫描后官方最优的 `num_threads=8`（`6.871 s`）作为公平基线。即使**计入完整启动/预热耗时**：新进程热盘完整 Shell 壁钟仅 **`4.48–5.00 s`**（快 **5.1×–5.7×**，禁用 60 GB 预分配低至 **`3.84 s`**）；5 场景 `pallax batch` 总耗时 **`9.43–9.54 s`**（均摊 **`1.89 s/场景`**，快 **13.5×**）；常驻 `pallax serve` + `--worker` 独立 CLI 壁钟仅 **`0.93–1.01 s`**（快 **25×–26×**）。
 
 ### 2. 多数据集定量精度对比（[`benchmarks/benchmark_accuracy_multi_dataset.py`](benchmarks/benchmark_accuracy_multi_dataset.py)）
 
