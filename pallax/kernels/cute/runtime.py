@@ -327,6 +327,28 @@ if _HAS_CUTE_IMPORT:
             has_side_effects=True,
         )
 
+    @cute.jit
+    def ptx_ld_global_nc_v2_f32(base_addr: cutlass.Int64, elem_off: cutlass.Int64):
+        """64-bit aligned read-only ``ld.global.nc.v2.f32`` returning ``(v0, v1)``."""
+        addr = base_addr + elem_off * cutlass.Int64(4)
+        return cute.arch.inline_ptx(
+            "ld.global.nc.v2.f32 {$0, $1}, [$2];",
+            write_only_types=[cutlass.Float32, cutlass.Float32],
+            read_only_args=[addr],
+            has_side_effects=False,
+        )
+
+    @cute.jit
+    def ptx_ld_global_nc_v4_f32(base_addr: cutlass.Int64, elem_off: cutlass.Int64):
+        """128-bit aligned read-only ``ld.global.nc.v4.f32`` returning ``(v0, v1, v2, v3)``."""
+        addr = base_addr + elem_off * cutlass.Int64(4)
+        return cute.arch.inline_ptx(
+            "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
+            write_only_types=[cutlass.Float32, cutlass.Float32, cutlass.Float32, cutlass.Float32],
+            read_only_args=[addr],
+            has_side_effects=False,
+        )
+
 
 @lru_cache(maxsize=1)
 def has_cute_dsl() -> bool:

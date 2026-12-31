@@ -18,6 +18,7 @@ from pallax.geometry.se3 import (
     se3_transform,
     skew,
     solve_cubic_all_real_roots as _solve_cubic_all_real_roots,
+    solve_spd_small,
     triangulation_angle_rad,
 )
 from pallax.geometry.triangulation import triangulate_two_view_dlt
@@ -716,7 +717,7 @@ def refine_relative_pose_sampson(
         H_ok = jnp.all(jnp.isfinite(H)) & jnp.all(jnp.isfinite(g))
         H_s = jnp.where(H_ok, H, jnp.eye(5, dtype=dtype))
         g_s = jnp.where(H_ok, g, jnp.zeros(5, dtype=dtype))
-        delta = -jnp.linalg.solve(H_s + lam * jnp.diag(jnp.maximum(jnp.diag(H_s), 1e-6)), g_s)
+        delta = -solve_spd_small(H_s + lam * jnp.diag(jnp.maximum(jnp.diag(H_s), 1e-6)), g_s)
         delta_ok = H_ok & jnp.all(jnp.isfinite(delta))
         delta_safe = jnp.where(delta_ok, delta, jnp.zeros_like(delta))
 

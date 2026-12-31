@@ -147,18 +147,18 @@ End-to-end throughput benchmarks below were measured back-to-back in isolated su
 
 | Pipeline Stage | Pallax Warm Disk (Mosaic Inc / Glob) | Pallax Steady Mosaic (Inc / Glob+Both) | Pallax Steady CuTe (Inc / Glob+Both) | Official COLMAP 4.2.1 CUDA (A100, 3-run med) | A100 Steady vs COLMAP |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| **Feature Extraction (SIFT)** | 3.29 s / 3.26 s | **0.104 s** / 0.107 s | **0.104 s** / 0.105 s *(best `0.098 s`)* | 1.068 s *(CUDA)* | **10.3× faster** |
-| **Matching + Verification (QR/Jacobi)** | 5.09 s / 4.99 s | 0.096 s / 0.100 s | **0.093 s** / 0.098 s *(best `0.091 s`)* | 0.155 s *(CUDA)* | **1.67× faster** |
-| **Incremental SfM (incl. BA)** | 3.82 s / — | 0.392 s *(best `0.382 s`)* / — | **0.382 s** *(best `0.376 s`)* / — | 4.533 s *(Ceres C++)* | **11.9× faster** |
-| **Global SfM (GLOMAP)** | — / 1.45 s | — / 0.215 s *(best `0.211 s`)* | — / **0.210 s** *(best `0.208 s`)* | 3.500 s *(GLOMAP C++)* | **16.7× faster** |
-| **Image Undistortion (RGB cache + async I/O)** | 0.34 s / 0.29 s | **0.025 s** / **0.025 s** | **0.025 s** / 0.029 s | 0.770 s | **30.8× faster** |
-| **PatchMatch MVS (8×16 2D CTA 64b Quad)** | 1.76 s / 1.72 s | 0.150 s / **0.146 s** *(best `0.143 s`)* | **0.146 s** / 0.147 s *(best `0.143 s`)* | 11.769 s *(CUDA)* | **80.6× faster** |
-| **Stereo Fusion (zero-copy GPU-resident)** | 0.51 s / 0.51 s | 0.026 s / **0.025 s** | 0.026 s / 0.026 s | 0.490 s | **19.6× faster** |
-| **Poisson Meshing (`3D cuFFT`)** | 0.53 s / 0.58 s (+`0.22 s` Del) | **0.031 s** / 0.034 s (+`0.164 s` Del) | 0.032 s / 0.034 s (+`0.164 s` Del) | 6.871 s *(optimal `num_threads=8`)*† | **222× faster** *(`1,650×` vs default)* |
-| **Total End-to-End (Inc + Dense + Poisson)** | **15.35 s** *(cold `67.80 s`)* | **0.907 s** *(best `0.871 s`)* | **0.853 s** *(best `0.837 s`)* | **25.66 s** *(excl. mesh `18.79 s`)*† | **30.1× faster** *(warm disk `1.67×`)* |
-| **Total End-to-End (Global + Dense + Both)** | **13.02 s** *(Poisson + Del)* | **0.828 s** *(best `0.821 s`)* | **0.870 s** *(best `0.828 s`)* | **24.62 s** *(Poisson only, no Del)*† | **29.7× faster** *(warm disk `1.89×`)* |
+| **Feature Extraction (SIFT)** | 2.81 s / 2.82 s | 0.104 s / **0.103 s** *(best `0.094 s`)* | **0.103 s** / **0.103 s** *(best `0.095 s`)* | 1.068 s *(CUDA)* | **10.4× faster** |
+| **Matching + Verification (QR/Jacobi + `plgpu.mma`)** | 4.44 s / 4.51 s | 0.102 s / **0.093 s** *(best `0.088 s`)* | 0.098 s / **0.093 s** *(best `0.089 s`)* | 0.155 s *(CUDA)* | **1.67× faster** |
+| **Incremental SfM (incl. BA)** | 3.34 s / — | 0.383 s *(best `0.374 s`)* / — | **0.366 s** *(best `0.359 s`)* / — | 4.533 s *(Ceres C++)* | **12.4× faster** |
+| **Global SfM (GLOMAP)** | — / 2.16 s | — / 0.234 s *(best `0.223 s`)* | — / **0.203 s** *(best `0.203 s`)* | 3.500 s *(GLOMAP C++)* | **17.2× faster** |
+| **Image Undistortion (RGB cache + async I/O)** | 0.33 s / 0.51 s | 0.027 s / **0.024 s** *(best `0.021 s`)* | **0.024 s** / **0.024 s** | 0.770 s | **32.1× faster** |
+| **PatchMatch MVS (8×16 2D CTA 64b Quad)** | 1.85 s / 1.82 s | 0.153 s / **0.144 s** *(best `0.142 s`)* | 0.147 s / **0.144 s** | 11.769 s *(CUDA)* | **81.7× faster** |
+| **Stereo Fusion (zero-copy GPU-resident)** | 0.51 s / 0.50 s | 0.026 s / **0.025 s** | **0.025 s** / **0.025 s** | 0.490 s | **19.6× faster** |
+| **Poisson Meshing (`3D cuFFT`)** | 0.56 s / 0.53 s (+`0.21 s` Del) | 0.031 s / 0.035 s (+`0.162 s` Del) | **0.030 s** / 0.035 s (+`0.161 s` Del) | 6.871 s *(optimal `num_threads=8`)*† | **229× faster** *(`1,705×` vs default)* |
+| **Total End-to-End (Inc + Dense + Poisson)** | **13.86 s** *(cold `67.46 s`)* | **0.862 s** *(best `0.856 s`)* | **0.837 s** *(best `0.821 s`)* | **25.66 s** *(excl. mesh `18.79 s`)*† | **30.7× faster** *(warm disk `1.85×`)* |
+| **Total End-to-End (Global + Dense + Both)** | **13.08 s** *(Poisson + Del)* | **0.852 s** *(best `0.825 s`)* | **0.799 s** *(best `0.790 s`)* | **24.62 s** *(Poisson only, no Del)*† | **30.8× faster** *(warm disk `1.88×`)* |
 
-> **† Fairness note**: On this 64-core server, Official COLMAP's default `PoissonMeshingOptions(num_threads=-1)` regresses to `51.16 s` (`70.17 s` Inc / `69.12 s` Global total) due to OpenMP thread oversubscription. Above we report COLMAP's swept optimal `num_threads=8` (`6.871 s`) as a fair baseline (against default `num_threads=-1`, steady-state Pallax is **82.3× faster** and warm-disk is **4.57×–5.31× faster**; excluding meshing completely, steady-state Pallax is still **22×–27× faster**).
+> **† Fairness note**: On this 64-core server, Official COLMAP's default `PoissonMeshingOptions(num_threads=-1)` regresses to `51.16 s` (`70.17 s` Inc / `69.12 s` Global total) due to OpenMP thread oversubscription. Above we report COLMAP's swept optimal `num_threads=8` (`6.871 s`) as a fair baseline (against default `num_threads=-1`, steady-state Pallax is **83.8×–86.5× faster** and warm-disk is **5.06×–5.28× faster**; excluding meshing completely, steady-state Pallax is still **23×–29× faster**).
 
 ### 2. Multi-Dataset Quantitative Accuracy ([`benchmarks/benchmark_accuracy_multi_dataset.py`](benchmarks/benchmark_accuracy_multi_dataset.py))
 

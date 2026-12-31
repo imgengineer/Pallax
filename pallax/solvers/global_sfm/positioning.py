@@ -572,14 +572,15 @@ def _solve_global_positioning_joint_impl(
     cam_stripe_idx = jnp.arange(M_b, dtype=jnp.int32) & (n_cam_stripes - 1)
 
     def _scatter_cam_add(vals: jnp.ndarray, dtype) -> jnp.ndarray:
+        v = vals.astype(dtype)
         if n_cam_stripes > 1:
             return (
-                jnp.zeros((n_cam_stripes, N_b, vals.shape[-1]), dtype=dtype)
+                jnp.zeros((n_cam_stripes, N_b) + v.shape[1:], dtype=dtype)
                 .at[cam_stripe_idx, obs_img]
-                .add(vals)
+                .add(v)
                 .sum(axis=0)
             )
-        return jnp.zeros((N_b, vals.shape[-1]), dtype=dtype).at[obs_img].add(vals)
+        return jnp.zeros((N_b,) + v.shape[1:], dtype=dtype).at[obs_img].add(v)
 
     d_obs_s = d_obs.astype(sdtype)
     p_valid_mask = jnp.all(jnp.isfinite(prior_pos), axis=-1) & jnp.all(jnp.isfinite(prior_w), axis=-1)
@@ -928,7 +929,7 @@ def _solve_global_positioning_joint_impl(
             U_damp_blk = U_diag_blk + U_damp_3[:, :, None] * eye3_s[None, :, :]
 
             AV = jnp.matmul(A_o, V_inv[obs_pt])
-            S_sub = jnp.zeros((N_b, 3, 3), dtype=sdtype).at[obs_img].add(jnp.matmul(AV, A_o))
+            S_sub = _scatter_cam_add(jnp.matmul(AV, A_o), sdtype)
             U_sym = jnp.asarray(0.5, dtype=sdtype) * (U_damp_blk + jnp.swapaxes(U_damp_blk, -1, -2))
             diag_fb_src = jnp.diagonal(U_sym, axis1=-2, axis2=-1)
             diag_fb = jnp.sqrt(
@@ -945,9 +946,7 @@ def _solve_global_positioning_joint_impl(
                 diag_fallback=diag_fb,
             )
 
-            W_Vinv_gX = jnp.zeros((N_b, 3), dtype=sdtype).at[obs_img].add(
-                -jnp.einsum("mij,mj->mi", A_o, Vinv_gX[obs_pt])
-            )
+            W_Vinv_gX = _scatter_cam_add(-jnp.einsum("mij,mj->mi", A_o, Vinv_gX[obs_pt]), sdtype)
             rhs_c_3 = jnp.where(node_mask[:, None], -(g_C - W_Vinv_gX), jnp.asarray(0.0, dtype=sdtype))
 
             def schur_mv(x):
@@ -955,8 +954,8 @@ def _solve_global_positioning_joint_impl(
                 Ao_x = jnp.einsum("mij,mj->mi", A_o, xa[obs_img])
                 v_pt = jnp.zeros((P_b, 3), dtype=sdtype).at[obs_pt].add(-Ao_x)
                 q_pt = jnp.einsum("pij,pj->pi", V_inv, v_pt)
-                Sx_o = jnp.zeros((N_b, 3), dtype=sdtype).at[obs_img].add(
-                    jnp.einsum("mij,mj->mi", A_o, xa[obs_img] + q_pt[obs_pt])
+                Sx_o = _scatter_cam_add(
+                    jnp.einsum("mij,mj->mi", A_o, xa[obs_img] + q_pt[obs_pt]), sdtype
                 )
                 de = xa[ej] - xa[ei]
                 Ae_de = jnp.einsum("eij,ej->ei", A_e, de)
@@ -997,12 +996,9 @@ def _solve_global_positioning_joint_impl(
 
         if use_sparse_schur:
             AV_m_s = jnp.matmul(A_o_s, V_inv_s[obs_pt])
-            W_Vinv_gX = (
-                jnp.zeros((N_b, 3), dtype=jnp.float64)
-                .at[obs_img]
-                .add(-jnp.einsum("mij,mj->mi", A_o_s, Vinv_gX_s[obs_pt]).astype(jnp.float64))
-                .reshape(D_c)
-            )
+            W_Vinv_gX = _scatter_cam_add(
+                -jnp.einsum("mij,mj->mi", A_o_s, Vinv_gX_s[obs_pt]), jnp.float64
+            ).reshape(D_c)
             S_half = _accumulate_sparse_schur_upper(
                 pair_m1,
                 pair_m2,

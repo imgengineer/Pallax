@@ -30,7 +30,12 @@ from .runtime import (
 )
 
 if _HAS_CUTE_IMPORT:
-    from .runtime import slice_batch_view
+    from .runtime import (
+        ptx_fma_f32,
+        ptx_ld_global_nc_v2_f32,
+        ptx_rcp_nr1,
+        slice_batch_view,
+    )
 
     _MSAC_TX = 128
     _MSAC_WARPS = 4
@@ -123,12 +128,13 @@ if _HAS_CUTE_IMPORT:
         acc2 = cutlass.Float32(0.0)
         acc3 = cutlass.Float32(0.0)
 
+        x1_base = x1.iterator.toint()
+        x2_base = x2.iterator.toint()
         idx = tidx
         while idx < N:
-            px1 = x1[idx, 0]
-            py1 = x1[idx, 1]
-            px2 = x2[idx, 0]
-            py2 = x2[idx, 1]
+            off2 = cutlass.Int64(idx) * cutlass.Int64(2)
+            px1, py1 = ptx_ld_global_nc_v2_f32(x1_base, off2)
+            px2, py2 = ptx_ld_global_nc_v2_f32(x2_base, off2)
             mv = mask[idx]
 
             # Hypothesis 0
@@ -139,9 +145,8 @@ if _HAS_CUTE_IMPORT:
             ft1 = f0_01 * px2 + f0_11 * py2 + f0_21
             num = px2 * fx0 + py2 * fx1 + fx2
             den = fx0 * fx0 + fx1 * fx1 + ft0 * ft0 + ft1 * ft1
-            den = cutlass.select_(den > eps, den, eps)
-            err = (num * num) / den
-            acc0 = acc0 + cutlass.select_(err < tsq, err, tsq) * mv
+            err = (num * num) * ptx_rcp_nr1(cute.arch.fmax(den, eps))
+            acc0 = ptx_fma_f32(cute.arch.fmin(err, tsq), mv, acc0)
 
             # Hypothesis 1
             fx0 = f1_00 * px1 + f1_01 * py1 + f1_02
@@ -151,9 +156,8 @@ if _HAS_CUTE_IMPORT:
             ft1 = f1_01 * px2 + f1_11 * py2 + f1_21
             num = px2 * fx0 + py2 * fx1 + fx2
             den = fx0 * fx0 + fx1 * fx1 + ft0 * ft0 + ft1 * ft1
-            den = cutlass.select_(den > eps, den, eps)
-            err = (num * num) / den
-            acc1 = acc1 + cutlass.select_(err < tsq, err, tsq) * mv
+            err = (num * num) * ptx_rcp_nr1(cute.arch.fmax(den, eps))
+            acc1 = ptx_fma_f32(cute.arch.fmin(err, tsq), mv, acc1)
 
             # Hypothesis 2
             fx0 = f2_00 * px1 + f2_01 * py1 + f2_02
@@ -163,9 +167,8 @@ if _HAS_CUTE_IMPORT:
             ft1 = f2_01 * px2 + f2_11 * py2 + f2_21
             num = px2 * fx0 + py2 * fx1 + fx2
             den = fx0 * fx0 + fx1 * fx1 + ft0 * ft0 + ft1 * ft1
-            den = cutlass.select_(den > eps, den, eps)
-            err = (num * num) / den
-            acc2 = acc2 + cutlass.select_(err < tsq, err, tsq) * mv
+            err = (num * num) * ptx_rcp_nr1(cute.arch.fmax(den, eps))
+            acc2 = ptx_fma_f32(cute.arch.fmin(err, tsq), mv, acc2)
 
             # Hypothesis 3
             fx0 = f3_00 * px1 + f3_01 * py1 + f3_02
@@ -175,9 +178,8 @@ if _HAS_CUTE_IMPORT:
             ft1 = f3_01 * px2 + f3_11 * py2 + f3_21
             num = px2 * fx0 + py2 * fx1 + fx2
             den = fx0 * fx0 + fx1 * fx1 + ft0 * ft0 + ft1 * ft1
-            den = cutlass.select_(den > eps, den, eps)
-            err = (num * num) / den
-            acc3 = acc3 + cutlass.select_(err < tsq, err, tsq) * mv
+            err = (num * num) * ptx_rcp_nr1(cute.arch.fmax(den, eps))
+            acc3 = ptx_fma_f32(cute.arch.fmin(err, tsq), mv, acc3)
 
             idx = idx + _MSAC_TX
 
@@ -282,7 +284,6 @@ if _HAS_CUTE_IMPORT:
         tsq = tsq_v[0]
         max_cost = maxc_v[0]
         eps_w = cutlass.Float32(1e-9)
-        one = cutlass.Float32(1.0)
         half = cutlass.Float32(0.5)
 
         smem = cmem.SmemAllocator()
@@ -310,41 +311,42 @@ if _HAS_CUTE_IMPORT:
         acc0 = cutlass.Float32(0.0)
         acc1 = cutlass.Float32(0.0)
 
+        x1_base = x1.iterator.toint()
+        x2_base = x2.iterator.toint()
         idx = tidx
         while idx < N:
-            px1 = x1[idx, 0]
-            py1 = x1[idx, 1]
-            px2 = x2[idx, 0]
-            py2 = x2[idx, 1]
+            off2 = cutlass.Int64(idx) * cutlass.Int64(2)
+            px1, py1 = ptx_ld_global_nc_v2_f32(x1_base, off2)
+            px2, py2 = ptx_ld_global_nc_v2_f32(x2_base, off2)
             mv = mask[idx]
 
             # Hypothesis 0
             w1 = a0_20 * px1 + a0_21 * py1 + a0_22
-            inv_w1 = one / cutlass.select_(cute.math.absf(w1) > eps_w, w1, eps_w)
+            inv_w1 = ptx_rcp_nr1(cutlass.select_(cute.math.absf(w1) > eps_w, w1, eps_w))
             dx1 = (a0_00 * px1 + a0_01 * py1 + a0_02) * inv_w1 - px2
             dy1 = (a0_10 * px1 + a0_11 * py1 + a0_12) * inv_w1 - py2
             ef = dx1 * dx1 + dy1 * dy1
             w2 = i0_20 * px2 + i0_21 * py2 + i0_22
-            inv_w2 = one / cutlass.select_(cute.math.absf(w2) > eps_w, w2, eps_w)
+            inv_w2 = ptx_rcp_nr1(cutlass.select_(cute.math.absf(w2) > eps_w, w2, eps_w))
             dx2 = (i0_00 * px2 + i0_01 * py2 + i0_02) * inv_w2 - px1
             dy2 = (i0_10 * px2 + i0_11 * py2 + i0_12) * inv_w2 - py1
             eb = dx2 * dx2 + dy2 * dy2
             err = half * (ef + eb)
-            acc0 = acc0 + cutlass.select_(err < tsq, err, tsq) * mv
+            acc0 = ptx_fma_f32(cute.arch.fmin(err, tsq), mv, acc0)
 
             # Hypothesis 1
             w1 = a1_20 * px1 + a1_21 * py1 + a1_22
-            inv_w1 = one / cutlass.select_(cute.math.absf(w1) > eps_w, w1, eps_w)
+            inv_w1 = ptx_rcp_nr1(cutlass.select_(cute.math.absf(w1) > eps_w, w1, eps_w))
             dx1 = (a1_00 * px1 + a1_01 * py1 + a1_02) * inv_w1 - px2
             dy1 = (a1_10 * px1 + a1_11 * py1 + a1_12) * inv_w1 - py2
             ef = dx1 * dx1 + dy1 * dy1
             w2 = i1_20 * px2 + i1_21 * py2 + i1_22
-            inv_w2 = one / cutlass.select_(cute.math.absf(w2) > eps_w, w2, eps_w)
+            inv_w2 = ptx_rcp_nr1(cutlass.select_(cute.math.absf(w2) > eps_w, w2, eps_w))
             dx2 = (i1_00 * px2 + i1_01 * py2 + i1_02) * inv_w2 - px1
             dy2 = (i1_10 * px2 + i1_11 * py2 + i1_12) * inv_w2 - py1
             eb = dx2 * dx2 + dy2 * dy2
             err = half * (ef + eb)
-            acc1 = acc1 + cutlass.select_(err < tsq, err, tsq) * mv
+            acc1 = ptx_fma_f32(cute.arch.fmin(err, tsq), mv, acc1)
 
             idx = idx + _MSAC_TX
 
@@ -737,13 +739,13 @@ if _HAS_CUTE_IMPORT:
         acc0 = cutlass.Float32(0.0)
         acc1 = cutlass.Float32(0.0)
 
+        p2d_base = pts2d.iterator.toint()
         idx = tidx
         while idx < N:
             px = pts3d[idx, 0]
             py = pts3d[idx, 1]
             pz = pts3d[idx, 2]
-            pu = pts2d[idx, 0]
-            pv = pts2d[idx, 1]
+            pu, pv = ptx_ld_global_nc_v2_f32(p2d_base, cutlass.Int64(idx) * cutlass.Int64(2))
             mv = mask[idx]
 
             # Pose 0
@@ -751,7 +753,7 @@ if _HAS_CUTE_IMPORT:
             cyp = r0_10 * px + r0_11 * py + r0_12 * pz + t0_y
             czp = r0_20 * px + r0_21 * py + r0_22 * pz + t0_z
             z_ok = czp > z_eps
-            inv_z = one / cutlass.select_(z_ok, czp, one)
+            inv_z = ptx_rcp_nr1(cutlass.select_(z_ok, czp, one))
             u = cxp * inv_z
             v = cyp * inv_z
             u2, v2, uv = u * u, v * v, u * v
@@ -760,20 +762,20 @@ if _HAS_CUTE_IMPORT:
             r6 = r4 * r2
             den = one + k4 * r2 + k5 * r4 + k6 * r6
             den_s = cutlass.select_(cute.math.absf(den) > d_eps, den, d_eps)
-            rad = (one + k1 * r2 + k2 * r4 + k3 * r6) / den_s
+            rad = (one + k1 * r2 + k2 * r4 + k3 * r6) * ptx_rcp_nr1(den_s)
             ud = u * rad + two * p1 * uv + p2 * (r2 + two * u2)
             vd = v * rad + p1 * (r2 + two * v2) + two * p2 * uv
             du = (fx * ud + cx) - pu
             dv = (fy * vd + cy) - pv
             err_sq = cutlass.select_(z_ok, du * du + dv * dv, big)
-            acc0 = acc0 + cutlass.select_(err_sq < tsq, err_sq, tsq) * mv
+            acc0 = ptx_fma_f32(cute.arch.fmin(err_sq, tsq), mv, acc0)
 
             # Pose 1
             cxp = r1_00 * px + r1_01 * py + r1_02 * pz + t1_x
             cyp = r1_10 * px + r1_11 * py + r1_12 * pz + t1_y
             czp = r1_20 * px + r1_21 * py + r1_22 * pz + t1_z
             z_ok = czp > z_eps
-            inv_z = one / cutlass.select_(z_ok, czp, one)
+            inv_z = ptx_rcp_nr1(cutlass.select_(z_ok, czp, one))
             u = cxp * inv_z
             v = cyp * inv_z
             u2, v2, uv = u * u, v * v, u * v
@@ -782,13 +784,13 @@ if _HAS_CUTE_IMPORT:
             r6 = r4 * r2
             den = one + k4 * r2 + k5 * r4 + k6 * r6
             den_s = cutlass.select_(cute.math.absf(den) > d_eps, den, d_eps)
-            rad = (one + k1 * r2 + k2 * r4 + k3 * r6) / den_s
+            rad = (one + k1 * r2 + k2 * r4 + k3 * r6) * ptx_rcp_nr1(den_s)
             ud = u * rad + two * p1 * uv + p2 * (r2 + two * u2)
             vd = v * rad + p1 * (r2 + two * v2) + two * p2 * uv
             du = (fx * ud + cx) - pu
             dv = (fy * vd + cy) - pv
             err_sq = cutlass.select_(z_ok, du * du + dv * dv, big)
-            acc1 = acc1 + cutlass.select_(err_sq < tsq, err_sq, tsq) * mv
+            acc1 = ptx_fma_f32(cute.arch.fmin(err_sq, tsq), mv, acc1)
 
             idx = idx + _MSAC_TX
 

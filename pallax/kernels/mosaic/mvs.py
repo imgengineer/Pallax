@@ -791,8 +791,6 @@ def _mlir_eval_plane_pair_mvs(
 
         fx_r = memref_d.load(refK_g, [i0, i0])
         fy_r = memref_d.load(refK_g, [i1, i1])
-        cx_r = memref_d.load(refK_g, [i0, i2])
-        cy_r = memref_d.load(refK_g, [i1, i2])
         inv_fx_r = arith.divf(
             f_one,
             arith.select(arith.cmpf(arith.CmpFPredicate.OGT, ptx_abs_f32(fx_r), f_eps6), fx_r, f_one),
@@ -804,15 +802,12 @@ def _mlir_eval_plane_pair_mvs(
         step_inv_fx_r = arith.mulf(f_step, inv_fx_r)
         step_inv_fy_r = arith.mulf(f_step, inv_fy_r)
 
-        geom_w = memref_d.load(gpar_g, [i0])
-        geom_max = memref_d.load(gpar_g, [i1])
-        init_fill = ptx_fma_f32(geom_w, geom_max, f_two) if use_geom else f_two
+        init_fill = (
+            ptx_fma_f32(memref_d.load(gpar_g, [i0]), memref_d.load(gpar_g, [i1]), f_two)
+            if use_geom
+            else f_two
+        )
         sentinel = ptx_max_f32(c_f32(1e6), ptx_fma_f32(init_fill, f_two, c_f32(10.0)))
-
-        xx_f = arith.sitofp(f32, memref_d.load(xs_g, [yi, ci])) if use_geom else f_zero
-        yy_f = arith.sitofp(f32, y_v) if use_geom else f_zero
-        cx_r_m05 = arith.subf(cx_r, f_half)
-        cy_r_m05 = arith.subf(cy_r, f_half)
 
         # Stage precomputed bilateral weights ONCE into 32-bit packed SMEM (lo=wn, hi=wrh)
         load_w_if = scf.IfOp(ref_ok, [], has_else=False)
@@ -887,8 +882,9 @@ def _mlir_eval_plane_pair_mvs(
             return ptx_fma_f32(wy, arith.subf(bot, top), top)
 
         def _eval_geom(
-            s_idx, depth, hc_u, hc_v, hc_w, src_base64, max_x_f, max_y_f, max_xi, max_yi,
+            s_idx, d_g, hc_u, hc_v, hc_w, src_base64, max_x_f, max_y_f, max_xi, max_yi,
         ):
+            depth = memref_d.load(d_g, [yi, ci])
             z_src = arith.mulf(depth, hc_w)
             hw_ok = arith.cmpf(arith.CmpFPredicate.OGT, hc_w, f_eps7)
             inv_hw = ptx_rcp_nr1(arith.select(hw_ok, hc_w, f_eps7))
@@ -907,12 +903,13 @@ def _mlir_eval_plane_pair_mvs(
                     ),
                 ),
             )
+            geom_max_g = memref_d.load(gpar_g, [i1])
             g_if = scf.IfOp(in_bc, [f32], has_else=True)
             with ir.InsertionPoint(g_if.then_block):
                 d_se = _bilinear_sample(
                     sdep_g, src_base64, uc, vc, max_xi, max_yi, is_f16=False
                 )
-                # Reload CTA-uniform srcK/R/t from L1 inside g_if so 15 registers do not stay live across the 5x5 NCC loop
+                # Reload CTA-uniform srcK/R/t/refK and pixel xs from L1 inside g_if so ~25 regs do not stay live across the 5x5 NCC loop
                 fx_raw_g = memref_d.load(srcK_g, [s_idx, i0, i0])
                 fy_raw_g = memref_d.load(srcK_g, [s_idx, i1, i1])
                 fx_sg = arith.select(arith.cmpf(arith.CmpFPredicate.OGT, ptx_abs_f32(fx_raw_g), f_eps6), fx_raw_g, f_one)
@@ -941,18 +938,22 @@ def _mlir_eval_plane_pair_mvs(
                 pb_z = ptx_fma_f32(R02, x_sb, ptx_fma_f32(R12, y_sb, arith.mulf(R22, z_sb)))
                 zb_ok = arith.cmpf(arith.CmpFPredicate.OGT, pb_z, f_eps4)
                 inv_zb = ptx_rcp_nr1(arith.select(zb_ok, pb_z, f_eps4))
-                ub = ptx_fma_f32(fx_r, arith.mulf(pb_x, inv_zb), cx_r_m05)
-                vb = ptx_fma_f32(fy_r, arith.mulf(pb_y, inv_zb), cy_r_m05)
-                du = arith.subf(ub, xx_f)
-                dv = arith.subf(vb, yy_f)
+                fx_rg = memref_d.load(refK_g, [i0, i0])
+                fy_rg = memref_d.load(refK_g, [i1, i1])
+                cx_rg = arith.subf(memref_d.load(refK_g, [i0, i2]), f_half)
+                cy_rg = arith.subf(memref_d.load(refK_g, [i1, i2]), f_half)
+                ub = ptx_fma_f32(fx_rg, arith.mulf(pb_x, inv_zb), cx_rg)
+                vb = ptx_fma_f32(fy_rg, arith.mulf(pb_y, inv_zb), cy_rg)
+                du = arith.subf(ub, arith.sitofp(f32, memref_d.load(xs_g, [yi, ci])))
+                dv = arith.subf(vb, arith.sitofp(f32, y_v))
                 rerr = ptx_sqrt_approx(ptx_fma_f32(du, du, ptx_fma_f32(dv, dv, f_eps8)))
                 g_ok = arith.andi(
                     arith.andi(is_finite_f32(d_se), arith.cmpf(arith.CmpFPredicate.OGT, d_se, f_eps4)),
                     arith.andi(zb_ok, is_finite_f32(rerr)),
                 )
-                scf.yield_([arith.select(g_ok, ptx_min_f32(rerr, geom_max), geom_max)])
+                scf.yield_([arith.select(g_ok, ptx_min_f32(rerr, geom_max_g), geom_max_g)])
             with ir.InsertionPoint(g_if.else_block):
-                scf.yield_([geom_max])
+                scf.yield_([geom_max_g])
             return g_if.results[0]
 
         def _insert_topk_reg(tk_vals, cost):
@@ -980,10 +981,10 @@ def _mlir_eval_plane_pair_mvs(
             inv_d = arith.divf(f_one, ptx_max_f32(d, f_eps6))
             nxD = arith.mulf(nx, inv_D)
             nyD = arith.mulf(ny, inv_D)
-            return d, inv_d, nxD, nyD, fok
+            return inv_d, nxD, nyD, fok
 
-        d0, inv_d0, nxD0, nyD0, fok0 = _load_hyp(d0_g, n0_g)
-        d1, inv_d1, nxD1, nyD1, fok1 = _load_hyp(d1_g, n1_g)
+        inv_d0, nxD0, nyD0, fok0 = _load_hyp(d0_g, n0_g)
+        inv_d1, nxD1, nyD1, fok1 = _load_hyp(d1_g, n1_g)
 
         def _finalize_carry(fin_h, fok_h):
             if is_sum_mode:
@@ -1049,7 +1050,7 @@ def _mlir_eval_plane_pair_mvs(
                     bqy = ptx_fma_f32(R10, rx, ptx_fma_f32(R11, ry, R12))
                     bqz = ptx_fma_f32(R20, rx, ptx_fma_f32(R21, ry, R22))
 
-                    def _eval_hyp_in_src(d, inv_d, nxD, nyD, fok, carry_h):
+                    def _eval_hyp_in_src(d_g, inv_d, nxD, nyD, fok, carry_h):
                         def _do_hyp():
                             fx_raw = memref_d.load(srcK_g, [s_idx, i0, i0])
                             fy_raw = memref_d.load(srcK_g, [s_idx, i1, i1])
@@ -1302,9 +1303,9 @@ def _mlir_eval_plane_pair_mvs(
                                     scf.yield_([f_two])
                                 c_val = ncc_if.results[0]
                                 gc = _eval_geom(
-                                    s_idx, d, hc_u, hc_v, hc_w, src_base64, max_x_f, max_y_f, max_xi, max_yi,
+                                    s_idx, d_g, hc_u, hc_v, hc_w, src_base64, max_x_f, max_y_f, max_xi, max_yi,
                                 )
-                                c_val = ptx_fma_f32(geom_w, gc, c_val)
+                                c_val = ptx_fma_f32(memref_d.load(gpar_g, [i0]), gc, c_val)
                             else:
                                 c_val = _run_patch_ncc()
 
@@ -1322,8 +1323,8 @@ def _mlir_eval_plane_pair_mvs(
                             scf.yield_(carry_h)
                         return list(h_if.results)
 
-                    next_c0 = _eval_hyp_in_src(d0, inv_d0, nxD0, nyD0, fok0, c0_in)
-                    next_c1 = _eval_hyp_in_src(d1, inv_d1, nxD1, nyD1, fok1, c1_in)
+                    next_c0 = _eval_hyp_in_src(d0_g, inv_d0, nxD0, nyD0, fok0, c0_in)
+                    next_c1 = _eval_hyp_in_src(d1_g, inv_d1, nxD1, nyD1, fok1, c1_in)
                     return next_c0 + next_c1
 
                 if has_src_valid:
@@ -1505,8 +1506,13 @@ def mosaic_mvs_eval_cost_pair(
         srcg_r, srcK_r, R_r, t_r, sidx_r, gpar_r, shw_r, sval_r, sdep_r,
         out0_r, out1_r, smem_w_r,
     ):
-        y = jax.lax.axis_index("y")
-        ct = jax.lax.axis_index("ct")
+        y_raw = jax.lax.axis_index("y")
+        ct_raw = jax.lax.axis_index("ct")
+        if hasattr(plgpu, "planar_snake") and n_yt >= 8 and n_ct >= 8:
+            lin = y_raw * jnp.int32(n_ct) + ct_raw
+            y, ct = plgpu.planar_snake(lin, (n_yt, n_ct), minor_dim=1, tile_width=8)
+        else:
+            y, ct = y_raw, ct_raw
 
         @inline_mgpu(
             arg_types=(

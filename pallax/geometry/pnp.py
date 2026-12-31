@@ -27,6 +27,7 @@ from pallax.geometry.se3 import (
     se3_transform,
     skew,
     solve_cubic_real_root as _solve_cubic_real_root,
+    solve_spd_small,
 )
 from pallax.kernels.buckets import (
     bucket_size,
@@ -177,27 +178,23 @@ def p3p_lambda_twist(
 
         def polish_step(_i, l_cur):
             l1, l2, l3 = l_cur[0], l_cur[1], l_cur[2]
-            r = jnp.array(
-                [
-                    l1 * l1 + l2 * l2 - 2.0 * b12 * l1 * l2 - a12,
-                    l1 * l1 + l3 * l3 - 2.0 * b13 * l1 * l3 - a13,
-                    l2 * l2 + l3 * l3 - 2.0 * b23 * l2 * l3 - a23,
-                ],
-                dtype=dtype,
-            )
-            J = 2.0 * jnp.array(
-                [
-                    [l1 - b12 * l2, l2 - b12 * l1, z],
-                    [l1 - b13 * l3, z, l3 - b13 * l1],
-                    [z, l2 - b23 * l3, l3 - b23 * l2],
-                ],
-                dtype=dtype,
-            )
-            detJ = jnp.linalg.det(J)
-            j_ok = jnp.isfinite(detJ) & (jnp.abs(detJ) > 1e-12)
-            safe_J = jnp.where(j_ok, J, jnp.eye(3, dtype=dtype))
-            dl = jnp.where(j_ok, jnp.linalg.solve(safe_J, r), jnp.zeros(3, dtype=dtype))
-            l_next = l_cur - dl
+            r0 = l1 * l1 + l2 * l2 - 2.0 * b12 * l1 * l2 - a12
+            r1 = l1 * l1 + l3 * l3 - 2.0 * b13 * l1 * l3 - a13
+            r2 = l2 * l2 + l3 * l3 - 2.0 * b23 * l2 * l3 - a23
+            # Exact closed-form cofactor inverse of J = 2 * [[j00, j01, 0], [j10, 0, j12], [0, j21, j22]]
+            j00 = l1 - b12 * l2
+            j01 = l2 - b12 * l1
+            j10 = l1 - b13 * l3
+            j12 = l3 - b13 * l1
+            j21 = l2 - b23 * l3
+            j22 = l3 - b23 * l2
+            det_m = -j00 * j12 * j21 - j01 * j10 * j22
+            j_ok = jnp.isfinite(det_m) & (jnp.abs(det_m) > 1.25e-13)
+            inv_2det = jnp.where(j_ok, jnp.asarray(0.5, dtype=dtype) / jnp.where(j_ok, det_m, o), z)
+            dl0 = inv_2det * (-j12 * j21 * r0 - j01 * j22 * r1 + j01 * j12 * r2)
+            dl1 = inv_2det * (-j10 * j22 * r0 + j00 * j22 * r1 - j00 * j12 * r2)
+            dl2 = inv_2det * (j10 * j21 * r0 - j00 * j21 * r1 - j01 * j10 * r2)
+            l_next = l_cur - jnp.stack([dl0, dl1, dl2], axis=0)
             return jnp.where(jnp.all(jnp.isfinite(l_next)) & jnp.all(l_next > 1e-9), l_next, l_cur)
 
         lam = jax.lax.fori_loop(0, 3, polish_step, lam)
@@ -381,7 +378,7 @@ def refine_pnp_lm(
         H_safe = jnp.where(H_ok, H, jnp.eye(6, dtype=dtype))
         g_safe = jnp.where(H_ok, g, jnp.zeros(6, dtype=dtype))
         diag = jnp.maximum(jnp.diag(H_safe), 1e-6)
-        delta = -jnp.linalg.solve(H_safe + lam * jnp.diag(diag), g_safe)
+        delta = -solve_spd_small(H_safe + lam * jnp.diag(diag), g_safe)
         delta_ok = H_ok & jnp.all(jnp.isfinite(delta))
         delta_safe = jnp.where(delta_ok, delta, jnp.zeros_like(delta))
 

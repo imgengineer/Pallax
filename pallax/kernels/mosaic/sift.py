@@ -1253,6 +1253,110 @@ def mosaic_sift_descriptor_hist_128(
         and cell_wsp.dtype == jnp.float32
         and K >= 128
     ):
+        from .runtime import (
+            LANE_COMPILER_PARAMS,
+            REF_RO,
+            REF_RW,
+            REF_WO,
+            extract_splat_scalar,
+            has_inline_mgpu,
+            inline_mgpu,
+            ptx_syncthreads,
+        )
+
+        if has_inline_mgpu():
+            grid_x = (K + 127) // 128
+
+            def _desc_lane_kern(bo0_r, m0_r, m1_r, pidx_r, wsp_r, out_r, s_pidx_r, s_wsp_r):
+                kt_ax = jax.lax.axis_index("kt")
+                cell_ax = jax.lax.axis_index("cell")
+
+                @inline_mgpu(
+                    arg_types=(
+                        REF_RO, REF_RO, REF_RO, REF_RO, REF_RO,
+                        REF_WO, REF_RW, REF_RW,
+                        plgpu.Layout.WG_SPLAT, plgpu.Layout.WG_SPLAT,
+                    ),
+                    return_type=(),
+                )
+                def _body(ctx, bo0_g, m0_g, m1_g, pidx_g, wsp_g, out_g, s_pidx, s_wsp, kt_fa, cell_fa):
+                    del ctx
+                    from jaxlib.mlir import ir
+                    from jaxlib.mlir.dialects import arith, gpu, memref as memref_d, scf
+
+                    i32 = ir.IntegerType.get_signless(32)
+                    idx_t = ir.IndexType.get()
+                    f32 = ir.F32Type.get()
+
+                    def ci(v):
+                        return arith.constant(i32, v)
+
+                    def cx(v):
+                        return arith.constant(idx_t, v)
+
+                    tid = arith.index_cast(i32, gpu.thread_id(gpu.Dimension.x))
+                    kt_i32 = extract_splat_scalar(kt_fa)
+                    cell_i32 = extract_splat_scalar(cell_fa)
+                    cell_idx = arith.index_cast(idx_t, cell_i32)
+
+                    if_tbl = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, tid, ci(64)), [], has_else=False)
+                    with ir.InsertionPoint(if_tbl.then_block):
+                        t_idx = arith.index_cast(idx_t, tid)
+                        memref_d.store(memref_d.load(pidx_g, [cell_idx, t_idx]), s_pidx, [t_idx])
+                        memref_d.store(memref_d.load(wsp_g, [cell_idx, t_idx]), s_wsp, [t_idx])
+                        scf.yield_([])
+                    ptx_syncthreads()
+
+                    k_i32 = arith.addi(arith.shli(kt_i32, ci(7)), tid)
+                    if_k = scf.IfOp(arith.cmpi(arith.CmpIPredicate.slt, k_i32, ci(K)), [], has_else=False)
+                    with ir.InsertionPoint(if_k.then_block):
+                        k_idx = arith.index_cast(idx_t, k_i32)
+                        z = arith.constant(f32, 0.0)
+                        c_bins = tuple(ci(o) for o in range(8))
+                        c1 = ci(1)
+
+                        lp = scf.ForOp(cx(0), cx(64), cx(1), [z] * 8)
+                        with ir.InsertionPoint(lp.body):
+                            iv = lp.induction_variable
+                            hs = list(lp.inner_iter_args)
+                            p_idx = arith.index_cast(idx_t, memref_d.load(s_pidx, [iv]))
+                            w_sp = memref_d.load(s_wsp, [iv])
+                            b0 = memref_d.load(bo0_g, [p_idx, k_idx])
+                            w0 = arith.mulf(memref_d.load(m0_g, [p_idx, k_idx]), w_sp)
+                            w1 = arith.mulf(memref_d.load(m1_g, [p_idx, k_idx]), w_sp)
+                            b1 = arith.select(
+                                arith.cmpi(arith.CmpIPredicate.eq, b0, c_bins[7]),
+                                c_bins[0],
+                                arith.addi(b0, c1),
+                            )
+                            next_hs = []
+                            for o in range(8):
+                                d0 = arith.select(arith.cmpi(arith.CmpIPredicate.eq, b0, c_bins[o]), w0, z)
+                                d1 = arith.select(arith.cmpi(arith.CmpIPredicate.eq, b1, c_bins[o]), w1, z)
+                                next_hs.append(arith.addf(arith.addf(hs[o], d0), d1))
+                            scf.yield_(next_hs)
+
+                        fin_h = list(lp.results)
+                        base_out = arith.shli(cell_i32, ci(3))
+                        for o in range(8):
+                            out_row = arith.index_cast(idx_t, arith.addi(base_out, c_bins[o]))
+                            memref_d.store(fin_h[o], out_g, [out_row, k_idx])
+                        scf.yield_([])
+
+                _body(bo0_r, m0_r, m1_r, pidx_r, wsp_r, out_r, s_pidx_r, s_wsp_r, kt_ax, cell_ax)
+
+            return plgpu.kernel(
+                _desc_lane_kern,
+                out_type=jax.ShapeDtypeStruct((128, K), jnp.float32),
+                scratch_types=(
+                    plgpu.SMEM((64,), jnp.int32),
+                    plgpu.SMEM((64,), jnp.float32),
+                ),
+                grid=(grid_x, 16),
+                grid_names=("kt", "cell"),
+                compiler_params=LANE_COMPILER_PARAMS,
+            )(bo0, m0, m1, cell_pidx, cell_wsp)
+
         bo0_p, _ = _pad_last_zero_multiple(bo0, 128)
         m0_p, _ = _pad_last_zero_multiple(m0, 128)
         m1_p, _ = _pad_last_zero_multiple(m1, 128)

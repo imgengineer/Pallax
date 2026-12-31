@@ -654,3 +654,74 @@ def ptx_red_shared_add_f32(smem_ir, elem_off_i32, val_f32):
         "l,f,~{memory}",
         has_side_effects=True,
     )
+
+
+def ptx_clip_f32(val_f32, lo_f32, hi_f32):
+    """``sm_75``-safe hardware clip ``max.f32(lo, min.f32(hi, val))``."""
+    return ptx_max_f32(lo_f32, ptx_min_f32(hi_f32, val_f32))
+
+
+def ptx_warp_reduce_sum_f32(val_f32):
+    """Full-warp 5-step butterfly FP32 sum reduction via ``shfl.sync.bfly.b32`` (``sm_75+``)."""
+    from jaxlib.mlir.dialects import arith as _mlir_arith
+
+    i32 = _mlir_ir.IntegerType.get_signless(32)
+    acc = val_f32
+    for off in (16, 8, 4, 2, 1):
+        acc = _mlir_arith.addf(acc, ptx_shfl_bfly_f32(acc, _mlir_arith.constant(i32, off)))
+    return acc
+
+
+def ptx_ld_global_nc_v2_f32(g_ir, off_f32_i64):
+    """64-bit aligned read-only ``ld.global.nc.v2.f32`` returning ``(v0, v1)`` (``sm_75+``)."""
+    f32 = _mlir_ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = _mlir_llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [off_f32_i64],
+        [-2147483648],
+        f32,
+        _mlir_llvm.GEPNoWrapFlags.none,
+    )
+    res_ty = _mlir_llvm.StructType.get_literal([f32, f32])
+    pair = _mlir_llvm.inline_asm(
+        res_ty,
+        [g_ptr],
+        "ld.global.nc.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l",
+        has_side_effects=False,
+    )
+    return (
+        _mlir_llvm.extractvalue(f32, pair, [0]),
+        _mlir_llvm.extractvalue(f32, pair, [1]),
+    )
+
+
+def ptx_ld_global_nc_v4_f32(g_ir, off_f32_i64):
+    """128-bit aligned read-only ``ld.global.nc.v4.f32`` returning ``(v0, v1, v2, v3)`` (``sm_75+``)."""
+    f32 = _mlir_ir.F32Type.get()
+    g_base = mgpu.utils.memref_ptr(g_ir)
+    g_ptr = _mlir_llvm.getelementptr(
+        g_base.type,
+        g_base,
+        [off_f32_i64],
+        [-2147483648],
+        f32,
+        _mlir_llvm.GEPNoWrapFlags.none,
+    )
+    res_ty = _mlir_llvm.StructType.get_literal([f32, f32, f32, f32])
+    quad = _mlir_llvm.inline_asm(
+        res_ty,
+        [g_ptr],
+        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=False,
+    )
+    return (
+        _mlir_llvm.extractvalue(f32, quad, [0]),
+        _mlir_llvm.extractvalue(f32, quad, [1]),
+        _mlir_llvm.extractvalue(f32, quad, [2]),
+        _mlir_llvm.extractvalue(f32, quad, [3]),
+    )
+

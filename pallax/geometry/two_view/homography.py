@@ -263,7 +263,7 @@ def _refine_one_homography_jax(
     max_err_px: jnp.ndarray,
 ) -> jnp.ndarray:
     """Exact FP64 Hartley DLT + analytical 8-DoF Soft-L1 Homography LM for one pair."""
-    from pallax.geometry.se3 import normalize_points_2d, safe_norm, safe_normalize
+    from pallax.geometry.se3 import normalize_points_2d, safe_norm, safe_normalize, solve_spd_small
     from pallax.types import HomographyLMState, HomographyTrialState
 
     dtype = H_init.dtype
@@ -397,7 +397,7 @@ def _refine_one_homography_jax(
             def _try_body(_tr, tst: HomographyTrialState) -> HomographyTrialState:
                 def _eval_try(inner: HomographyTrialState) -> HomographyTrialState:
                     A_lm = JTJ_s * act_outer + jnp.diag(inner.lam * diag_h * active_9) + inact_diag + 1e-12 * eye9
-                    dx = -jnp.linalg.solve(A_lm, JTr_s * active_9) * active_9
+                    dx = -solve_spd_small(A_lm, JTr_s * active_9) * active_9
                     H_cand = inner.H + dx.reshape(3, 3)
                     r_cand, s_cand, c_cand, _ = _eval_h(H_cand)
                     ok_step = (

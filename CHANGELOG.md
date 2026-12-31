@@ -4,6 +4,23 @@ All notable changes to **Pallax** are documented in this file.
 
 ## [Unreleased]
 
+### Pallas Mosaic GPU Advanced Kernel Pass & Zero-cuSOLVER Solver Optimizations (`sm_75`–`sm_120`)
+
+- **Wave 1A — Single-Barrier Zero-Pad `LoweringSemantics.Lane` PTX Upgrades (`mosaic/{runtime,caspar,geometry,sift}.py`)**:
+  - Added `sm_75`-legal inline PTX helpers (`ptx_clip_f32`, `ptx_warp_reduce_sum_f32`, `ptx_ld_global_nc_v2_f32`, `ptx_ld_global_nc_v4_f32`).
+  - Upgraded `caspar` (`bc_linearize` **`0.0140 ms`**, **1.57×**; `schur_precond` **`0.0133 ms`**, **2.26×**; `schur_bwd` **`0.0110 ms`**), `geometry` MSAC (`sampson_msac_scores` **`0.0134 ms`**, **1.49×**; `homography_msac_scores` **`0.0163 ms`**; `pnp_msac_scores` **`0.0176 ms`**), and `sift_descriptor_hist_128` (**`0.0322 ms`**, 512 B SMEM table, 40 regs) to single-barrier zero-pad `Lane` kernels.
+  - Upgraded `mosaic_local_correlation_nhwc` (RoMa v2) to 128-bit `vec4` read-only loads + 4-register lane-captured row cache + parallel coalesced warp stores (**`0.0739 ms`**, 47 regs, 0 spills) and lowered the default Lane dispatch guard from `16384 → 4096` pixels (**9.5× faster** than XLA at `2×64×64×128`).
+- **Wave 1B — Zero-Spill Ampere `plgpu.mma` Split-N Matcher & Hopper/Blackwell TMA (`mosaic/{blackwell,geometry}.py`)**:
+  - Re-architected `mosaic_match_descriptors_top2_tensorcore` on Ampere/Ada (`sm_80`/`sm_86`/`sm_89`) with zero-spill `BM=64, BN=64` double-buffered `cp.async` + `plgpu.mma` (`160–162` regs, `0 bytes spill`), Split-N multi-CTA parallelism (`_choose_split_n` + `_merge_split_top2`), `v2_s (2, 128)` `CP_ASYNC` legality, `plgpu.max`/`plgpu.min` + `reduction_scratch_bytes=6144`, `unsafe_no_auto_barriers=True`, and 64-lane `inline_mgpu` epilogues; added grouped TMA epilogue stores and double-buffered `k_iters > 1` K-loops for Hopper/Blackwell (`sm_90a`/`sm_100a`/`sm_120`).
+  - Wired verified Ampere `D == 128` crossover thresholds (`B1*B2 >= 2560²` for `cross=False`, `>= 4096²` for `cross=True`) into `mosaic_match_descriptors_top2`: beats CuTe `cuBLAS+Lane` by **1.35×–1.75×** (`0.0818` vs `0.1108 ms` at `4096²` `cross=True`; `0.0487` vs `0.0763 ms` at `cross=False`; `0.1457` vs `0.2552 ms` at `8192²` `cross=False`) while eliminating FP16 HBM truncation (**0/4096** index mismatches and `3.87e-07` error vs exact FP32 reference — **315×** more accurate than FP16-truncated cuBLAS).
+- **Wave 2 — Zero-cuSOLVER Tiny Solvers, Full-Path Striped FP64 Scatters, MVS `planar_snake` & CuTe Backports (`geometry/{se3,pnp,two_view/{solvers,homography}}.py`, `solvers/{bundle_adjustment/ceres,global_sfm/positioning}.py`, `kernels/{mosaic/mvs,cute/{runtime,geometry}}.py`)**:
+  - Added closed-form unrolled register-resident `solve_spd_small(S, b)` (`LDL^T`, **4.8×** faster standalone than cuSOLVER at `D=5, 6`, fusing directly into XLA LM loops) for 5-DoF Sampson LM (`refine_relative_pose_sampson`), 6-DoF PnP LM (`refine_pnp_lm`), and 9×9 Homography LM (`_refine_one_homography_jax`); replaced batched 3×3 cuSOLVER LU in P3P Newton polish (`p3p_lambda_twist`) with exact 6-multiply closed-form sparse cofactor inversion.
+  - Applied adaptive striped FP64 scatters across all remaining unstriped camera-pose / camera-position scatters in `ceres.py` (`W_Vinv_gp_pose` **5.63× faster**, `0.1143 → 0.0203 ms`, plus `S_pi`, PCG `W_Vinv_gp_pose`, `Sx_pose`, `S_pose_sub`) and `positioning.py` (`S_sub`, `W_Vinv_gX`, `Sx_o`).
+  - Added `plgpu.planar_snake` 2D CTA swizzling + deferred geom coordinate/camera loads to `mosaic_mvs_eval_cost_pair` (`0 bytes spill`), and backported 64-bit `ld.global.nc.v2.f32` + `ptx_rcp_nr1` into CuTe `sampson`/`homography`/`pnp` MSAC (`pnp_msac` `0.020 → 0.0183 ms`).
+- **Verified Idle-A100 80GB Results (`jax[cuda13]==0.12.2`, `nvidia-cutlass-dsl==4.9.1`, `0 bytes spill` across all 18 Mosaic kernels)**:
+  - **Pallas Mosaic GPU** now ties or beats CuTe DSL on **17/18** production GPU kernels (verified zero-DCE all-leaves `fori_loop`), cutting Sceaux Castle Inc+Poisson steady median `0.907 →` **`0.862 s`** (best `0.856 s`) and warm-disk Inc `15.35 →` **`13.86 s`** (**1.85× faster** than Official COLMAP 4.2.1 CUDA `25.66 s`).
+  - **NVIDIA CuTe DSL** cuts Sceaux Castle Global+Both steady median to **`0.799 s`** (best **`0.790 s`** — sub-0.8s, **30.8× faster** than Official COLMAP CUDA while building both Poisson & Delaunay meshes) and Inc+Poisson to **`0.837 s`** (best **`0.821 s`**, **30.7× faster**), with Inc SfM **`0.366 s`** and Global SfM **`0.203 s`**.
+
 ### NVIDIA CuTe DSL GPU Kernel Backend (`sm_80+`)
 
 - **Full 18-Kernel NVIDIA CuTe DSL Backend (`pallax/kernels/cute/`, `pallax/kernels/backend.py`)**:

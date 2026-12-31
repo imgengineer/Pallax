@@ -252,20 +252,20 @@ def _run_ba_lm_gpu(
         pose_pack = jnp.stack(u_cols, axis=-1).astype(acc_dtype)
         M_obs = obs_img.shape[0]
         n_stripes = 128 if (M_obs >= 1024 and N_pose <= 32) else (32 if (M_obs >= 1024 and N_pose <= 128) else 1)
-        if n_stripes > 1:
-            stripe_idx = jnp.arange(M_obs, dtype=jnp.int32) & jnp.int32(n_stripes - 1)
-            pose_tot = jnp.sum(
-                jnp.zeros((n_stripes, N_pose, pose_pack.shape[-1]), dtype=acc_dtype)
-                .at[stripe_idx, obs_pose_idx]
-                .add(pose_pack),
-                axis=0,
-            )
-        else:
-            pose_tot = (
-                jnp.zeros((N_pose, pose_pack.shape[-1]), dtype=acc_dtype)
-                .at[obs_pose_idx]
-                .add(pose_pack)
-            )
+        stripe_idx = jnp.arange(M_obs, dtype=jnp.int32) & jnp.int32(n_stripes - 1) if n_stripes > 1 else None
+
+        def _scatter_pose(vals: jnp.ndarray, out_dtype) -> jnp.ndarray:
+            v = vals.astype(out_dtype)
+            if n_stripes > 1:
+                return jnp.sum(
+                    jnp.zeros((n_stripes, N_pose) + v.shape[1:], dtype=out_dtype)
+                    .at[stripe_idx, obs_pose_idx]
+                    .add(v),
+                    axis=0,
+                )
+            return jnp.zeros((N_pose,) + v.shape[1:], dtype=out_dtype).at[obs_pose_idx].add(v)
+
+        pose_tot = _scatter_pose(pose_pack, acc_dtype)
         U_pose_blocks = _unpack_sym_6x6(pose_tot[:, :21])
         g_pose = pose_tot[:, 21:27]
         U_pi_fused = pose_tot[:, 27:].reshape(D_pose, D_intr) if fuse_upi else None
@@ -388,15 +388,11 @@ def _run_ba_lm_gpu(
                 # Exact FP64 O(M) Schur RHS W V^{-1} g_pt across dense/chunked/sparse paths
                 # (eliminates FP32 RHS gradient floor & guarantees dense/sparse convergence parity).
                 we_gp_d = jnp.einsum("mrj,mj->mr", J_pt.astype(dtype), Vinv_gp[obs_pt]) * w[:, None]
-                W_Vinv_gp_pose = (
-                    jnp.zeros((N_pose, 6), dtype=dtype)
-                    .at[obs_pose_idx]
-                    .add(
-                        jnp.einsum("mri,mr->mi", J_pose.astype(dtype), we_gp_d)
-                        * (obs_pose_valid_s.astype(dtype)[:, None] if compact_poses else 1.0)
-                    )
-                    .reshape(D_pose)
-                )
+                W_Vinv_gp_pose = _scatter_pose(
+                    jnp.einsum("mri,mr->mi", J_pose.astype(dtype), we_gp_d)
+                    * (obs_pose_valid_s.astype(dtype)[:, None] if compact_poses else 1.0),
+                    dtype,
+                ).reshape(D_pose)
                 if has_intr:
                     if compact_intr:
                         W_Vinv_gp_intr = jnp.sum(
@@ -466,12 +462,7 @@ def _run_ba_lm_gpu(
                             + Wp_d[:, :, 1:2] * WVi_obs[:, None, :, 1]
                             + Wp_d[:, :, 2:3] * WVi_obs[:, None, :, 2]
                         )
-                        S_pi = (
-                            jnp.zeros((N_pose, 6, D_intr), dtype=dtype)
-                            .at[obs_pose_idx]
-                            .add(S_pi_m)
-                            .reshape(D_pose, D_intr)
-                        )
+                        S_pi = _scatter_pose(S_pi_m, dtype).reshape(D_pose, D_intr)
                         W_Vinv_WT = jnp.concatenate(
                             [
                                 jnp.concatenate([S_pp, S_pi], axis=1),
@@ -654,12 +645,11 @@ def _run_ba_lm_gpu(
             else:
                 e_gp = jnp.einsum("mrj,mj->mr", J_pt, Vinv_gp[obs_pt])
                 we_gp = e_gp * w_s[:, None]
-                W_Vinv_gp_pose = (
-                    jnp.zeros((N_pose, 6), dtype=sdtype)
-                    .at[obs_pose_idx]
-                    .add(jnp.einsum("mri,mr->mi", J_pose, we_gp) * (obs_pose_valid_s[:, None] if compact_poses else 1.0))
-                    .reshape(D_pose)
-                )
+                W_Vinv_gp_pose = _scatter_pose(
+                    jnp.einsum("mri,mr->mi", J_pose, we_gp)
+                    * (obs_pose_valid_s[:, None] if compact_poses else 1.0),
+                    sdtype,
+                ).reshape(D_pose)
                 if has_intr:
                     if compact_intr:
                         W_Vinv_gp_intr = jnp.einsum("mrk,mr->k", J_intr, we_gp)
@@ -705,9 +695,11 @@ def _run_ba_lm_gpu(
                     diff_m = wu_m_v - jnp.einsum("mrj,mj->mr", J_pt, q_pt[obs_pt]) * w_s[:, None]
 
                     Sx_pose = (
-                        jnp.zeros((N_pose, 6), dtype=sdtype)
-                        .at[obs_pose_idx]
-                        .add(jnp.einsum("mri,mr->mi", J_pose, diff_m) * (obs_pose_valid_s[:, None] if compact_poses else 1.0))
+                        _scatter_pose(
+                            jnp.einsum("mri,mr->mi", J_pose, diff_m)
+                            * (obs_pose_valid_s[:, None] if compact_poses else 1.0),
+                            sdtype,
+                        )
                         + jnp.einsum("cij,cj->ci", H_prior, x_pose)
                     ).reshape(D_pose)
                     if has_intr:
@@ -729,9 +721,10 @@ def _run_ba_lm_gpu(
                 eps_s = jnp.asarray(1e-7 if is_fp32_schur else 1e-9, dtype=sdtype)
                 VJ_m = jnp.einsum("mij,mrj->mri", V_inv[obs_pt], J_pt)
                 B_m = jnp.einsum("mri,msi->mrs", J_pt, VJ_m) * (w_s * w_s)[:, None, None]
-                S_pose_sub = jnp.zeros((N_pose, 6, 6), dtype=sdtype).at[obs_pose_idx].add(
+                S_pose_sub = _scatter_pose(
                     jnp.einsum("mri,mrs,msj->mij", J_pose, B_m, J_pose)
-                    * (obs_pose_valid_s[:, None, None] if compact_poses else 1.0)
+                    * (obs_pose_valid_s[:, None, None] if compact_poses else 1.0),
+                    sdtype,
                 )
                 U_pose_damp_blocks = U_pose_blocks + jax.vmap(jnp.diag)(
                     U_damp[:D_pose].reshape(N_pose, 6)
