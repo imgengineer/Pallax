@@ -389,7 +389,7 @@ def test_remaining_cli_tools_and_stereo_rectifier(tmp_path: Path):
     cmds = set(sub_actions[0].choices.keys())
     expected = {
         "reconstruct", "extract", "match", "sfm", "ba", "dense", "mesh", "model",
-        "export-config", "export-aot", "info", "version", "help",
+        "batch", "serve", "export-config", "export-aot", "info", "version", "help",
     }
     assert expected == cmds == set(ALL_SUBCOMMANDS)
 
