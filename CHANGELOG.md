@@ -4,6 +4,20 @@ All notable changes to **Pallax** are documented in this file.
 
 ## [Unreleased]
 
+### Strict COLMAP 4.2.1 High-Resolution Dense Alignment (`Quality::HIGH`) & Native `r=5/6` Cooperative GPU MVS Kernels
+
+- **Strict COLMAP 4.2.1 Dense Defaults (`pallax/config.py`, `pallax/geometry/undistort.py`, `pallax/dense/mvs/runner.py`)**:
+  - Aligned `MVSConfig`, `FusionConfig`, and all `undistort_*` entrypoints strictly with official **COLMAP 4.2.1** (`AutomaticReconstructionController::Quality::HIGH`, `PatchMatchOptions`, `StereoFusionOptions`, and `workspace.cc` `__auto__, 20`):
+    - `MVSConfig`: `max_image_size=2400`, `num_src_images=20`, `window_radius=5` (11×11), `window_step=1`, `num_iterations=5`, `geom_consistency=True`, `geom_consistency_weight=0.3`, `geom_consistency_max_cost=3.0`, `ncc_sigma_color=0.2`, `ncc_sigma_spatial=-1.0` (auto-resolved to `float(window_radius)` matching `patch_match.cc:406`), `min_tri_angle_deg=1.0`, `top_k_views=4`.
+    - `FusionConfig`: `min_num_consistent=4` (1 reference + 4 consistent source views = COLMAP `min_num_pixels=5`), keeping `max_reproj_error=2.0`, `max_depth_error=0.01`, `max_normal_error_deg=10.0`, `min_triangulation_angle_deg=3.0`.
+  - Fixed radius-aware VRAM chunk sizing in `pallax/dense/mvs/runner.py` (`(64 + 4*(2*r+1)^2 + 8*S)*H*W` instead of hardcoded 5×5 patch footprint) so 11×11 patches at `2400px` never underestimate GPU memory.
+- **Native GPU `r=1..6` PatchMatch MVS (`pallax/kernels/mosaic/mvs.py`, `pallax/kernels/cute/mvs.py`)**:
+  - Upgraded **both** Pallas Mosaic GPU and NVIDIA CuTe DSL MVS kernels from `radius <= 4` to `radius <= 6` (up to 13×13 = 169 taps) with **zero fallback to slow XLA** and `< 48 KB` static SMEM (`sm_75`–`sm_120` legal):
+    - Added **2-thread-per-pixel `8×8` cooperative dual-hypothesis CTAs (`coop_dual` for `radius >= 5`)** sharing `(n_taps, 64)` bank-conflict-free 32-bit packed SMEM (`30.25 KB` at `r=5`, `42.25 KB` at `r=6`, 5 CTAs/SM on A100) with stride-2 cooperative staging, unconditional CTA barrier (deadlock-free on border tiles), and half live register carry.
+    - Added rolled bilateral precompute loops for `side >= 9` and **4-way chunked decoupled MLP** predicated 64-bit quad loads for `side > 5` across both backends, plus **2D planar-snake CTA swizzling (`tile_width=8`)** in CuTe DSL (cutting CuTe `r=5` `eval_cost_pair` by **-22.7%**, `45.53 → 35.19 ms` Photo / `36.42 ms` Geom at `2400×1803, S=20` = **298B taps/s**, vs Mosaic `36.84 / 37.87 ms`, parity `1.56e-05`).
+  - Verified on idle A100 80GB Sceaux Castle (`11 × 2832×2128 → 2400×1803`) with zero-override `PipelineConfig()`: `11/11` sparse (`6,411` pts / `0.381 px`), PatchMatch MVS **`12.35 s`** CuTe / **`13.76 s`** Mosaic, **`982,777`** / **`982,284`** dense fused 3D points (`0.90 s`, mean `6.45` consistent source views), and `79.6K`-face Poisson mesh (`0.12 s`).
+  - Expanded `tests/test_colmap_defaults_and_calibration.py` and `tests/test_cute_dsl_backend.py` to assert all COLMAP 4.2.1 dense defaults, `sigma_spatial <= 0` resolution, and `r=5/6` `coop_dual` GPU/CPU parity.
+
 ### Full-Stack P0–P3 Performance & Hardware Scaling Pass (Warm-Disk CLI, Single-CTA LDL^T, Zero-HBM CuTe TC Matcher, Sparse Schur BA, GPU TSDF Meshing, Hopper/Blackwell TMA+Cluster & Multi-GPU `PallaxServerPool`)
 
 - **P0-1 — Warm-Disk CLI Startup (`exec_cache.py`, `compilation.py`, `pipeline.py`, `cli/__init__.py`)**:

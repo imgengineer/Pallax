@@ -102,15 +102,30 @@
 | `match_descriptors_top2`（FP16 TC, `cross=F`） | `8192×8192×128` | **`0.1457 ms`** *(0 B, `plgpu.mma`)* | `0.1550 ms` *(原 `0.2552`, 零 HBM)* | **0.94×** | **`0.00e+00`** *(0/8192)* |
 | `pnp_msac_scores` | `1024×1024` | **`0.0176 ms`** *(0 B)* | `0.0183 ms` | **0.96×** | `0.00e+00` |
 | `local_correlation_nhwc`（RoMa v2） | `2×64×64×128, r=3` | **`0.0739 ms`** *(0 B)* | `0.0750 ms` | **0.99×** | `1.69e-07` |
-| `mvs_precompute_ref_bilateral` | `532×800, r=2` | **`0.0414 ms`** *(0 B)* | `0.0425 ms` | **0.97×** | `0.00e+00` |
+| `mvs_precompute_ref_bilateral` | `532×800, r=2` / `1803×2400, r=5` | **`0.0414 ms`** / **`1.80 ms`** *(0 B)* | `0.0425 ms` / `1.86 ms` | **0.97×** | `0.00e+00` |
 | `mvs_propagate_planes_8nb` | `2×532×400` | **`0.0334 ms`** *(0 B)* | **`0.0334 ms`** | **1.00×** | `2.38e-07` |
-| `mvs_eval_cost_pair`（photo） | `532×400, S=8, k=4` | `0.4055 ms` *(0 B)* | **`0.3780 ms`** | `1.07×` | `3.25e-05` |
-| `mvs_eval_cost_pair`（geom） | `532×400, S=8, k=4` | **`0.4283 ms`** *(0 B)* | `0.4343 ms` | **0.99×** | `3.15e-05` |
+| `mvs_eval_cost_pair`（photo, `r=2`） | `532×400, S=8, k=4` | `0.4055 ms` *(0 B)* | **`0.3780 ms`** | `1.07×` | `3.25e-05` |
+| `mvs_eval_cost_pair`（geom, `r=2`） | `532×400, S=8, k=4` | **`0.4283 ms`** *(0 B)* | `0.4343 ms` | **0.99×** | `3.15e-05` |
+| `mvs_eval_cost_pair`（photo, `r=5` 11×11 `coop_dual`） | `1803×1200, S=20, k=4` | `36.84 ms` *(0 B, 30.25 KB SMEM)* | **`35.19 ms`** *(298B taps/s)* | `1.05×` | `1.56e-05` |
+| `mvs_eval_cost_pair`（geom, `r=5` 11×11 `coop_dual`） | `1803×1200, S=20, k=4` | `37.87 ms` *(0 B, 30.25 KB SMEM)* | **`36.42 ms`** *(2D snake + 4-MLP)* | `1.04×` | `1.56e-05` |
 | `caspar_tiled_bc_linearize` | `102.4k obs` | **`0.0140 ms`** *(0 B)* | `0.0146 ms` | **0.96×** | `1.63e-07` |
 | `caspar_tiled_schur_precond` | `102.4k obs` | **`0.0133 ms`** *(0 B)* | `0.0134 ms` | **1.00×** | `1.68e-07` |
 | `caspar_tiled_schur_fwd` | `102.4k obs` | **`0.0112 ms`** *(0 B)* | `0.0126 ms` | **0.89×** | `0.00e+00` |
 | `caspar_tiled_schur_bwd` | `102.4k obs` | **`0.0110 ms`** *(0 B)* | `0.0127 ms` | **0.87×** | `1.59e-07` |
 | `ldlt_solve_f64`（50 轮循环，`D=16 / 48 / 66`） | `D×D` FP64 SPD | **`0.78 / 2.39 / 4.01 ms`** *(vs cuSOLVER `3.28 / 3.66 / 5.66 ms`)* | `1.00 / 2.54 / 4.08 ms` | **0.78–0.98×** | `< 1e-14` |
+
+### 3. COLMAP 4.2.1 `Quality::HIGH` 默认高分辨率稠密端到端实测（A100 80GB，Sceaux Castle）
+
+零参数覆盖直接运行默认 `PipelineConfig()`（`SIFT max_image_size=3200, max_num_features=8192`；`MVS max_image_size=2400 → 2400×1803`, `window_radius=5` 11×11, `window_step=1`, `num_iterations=5`, `num_src_images=20`, `geom_consistency=True (w=0.3, max=3.0)`, `ncc_sigma_color=0.2`, `ncc_sigma_spatial=-1 → 5.0`；`Fusion min_num_consistent=4` 即含参考帧 5 视角一致、`max_reproj_error=2.0`, `max_depth_error=0.01`, `max_normal_error_deg=10.0`, `min_triangulation_angle_deg=3.0`）：
+
+| 指标（Sceaux Castle `11 × 2832×2128 → 2400×1803`） | Pallas Mosaic GPU（稳态） | NVIDIA CuTe DSL（稳态） | 说明 |
+| --- | :---: | :---: | --- |
+| **稀疏重建（SIFT + Match + Verify + Inc SfM）** | `1.05 s`（`6,411` 点 / `0.381 px`） | **`0.85 s`**（`6,411` 点 / `0.381 px`） | 双后端 11/11 注册且稀疏模型完全一致 |
+| **去畸变（`2400×1803`）** | **`0.312 s`** | `0.331 s` | 复用 Stage-1 解码 RGB |
+| **PatchMatch MVS（`r=5` 11×11 `coop_dual` + 4-MLP）** | `13.76 s` | **`12.35 s`** | 零 XLA 回退，双后端 `median_cost` 完全一致 |
+| **稠密融合（`min_num_consistent=4` = 5 视角）** | **`0.897 s`**（`982,284` 点） | `0.899 s`（**`982,777` 点**） | 平均 `6.45` 个一致源视角（总计 `7.45` 视角） |
+| **Poisson 网格化** | **`0.122 s`**（`79,568` 面） | `0.126 s`（`79,564` 面） | `60.6K` 顶点 |
+| **端到端总耗时（含 ~1 GB 稠密图与 PLY 落盘）** | `24.99 s` *(计算阶段 `16.14 s`)* | **`20.71 s`** *(计算阶段 **`14.56 s`**)* | 默认高分辨率单命令直接产出近百万级洁净点云 |
 
 > **† 精度与全叶子无 DCE 说明**：上表在 `jax.lax.fori_loop` 中累加全部非空输出叶子（消除 XLA 死代码消除）。对于 FP16 匹配，Mosaic GPU（`plgpu.mma`）与 CuTe DSL（`mma.sync.m16n8k16`）双后端现均在片上以 FP32 累加器直接归约，零 HBM 物化且彼此完全一致（**`0.00e+00`** 误差、**`0/4096` 索引失配**）。所有 Mosaic GPU 核经 `MOSAIC_GPU_DUMP_PTXAS=1` 实测均为 **`0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`**，且全部 `Lane` 核保持 `sm_75` 合法性（兼容 Turing T4）；4 个新增 Hopper/Blackwell TMA & Cluster Multicast 核在 `(9,0)`/`(10,0)`/`(12,0)` 下编译通过并在 `InterpretGPUParams(detect_races=True)` 下零竞态验证通过。
 

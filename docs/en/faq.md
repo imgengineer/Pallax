@@ -89,10 +89,10 @@ Provide a directory of binary masks (white = keep, black = ignore) via `--masks 
 
 ### 9. My fused dense point cloud is noisy or too dense — how do I tune it?
 
-Cross-view deduplication (`fusion.deduplicate=True`) and triangulation-angle filtering (`fusion.min_triangulation_angle_deg=3.0`) are enabled by default:
-- **Reduce noise / distant background outliers**: Increase `--fusion.min_triangulation_angle_deg 4.0`, raise `--fusion.min_num_consistent 3`, or set `--fusion.bounding_box xmin,ymin,zmin,xmax,ymax,zmax`.
+By default `pallax` strictly matches official **COLMAP 4.2.1 `Quality::HIGH`** dense settings (`mvs.max_image_size=2400`, `mvs.window_radius=5`, `mvs.num_src_images=20`, `fusion.min_num_consistent=4` i.e. 5 total views including ref, `fusion.min_triangulation_angle_deg=3.0`, and cross-view deduplication `fusion.deduplicate=True`):
+- **Reduce noise / distant background outliers**: Increase `--fusion.min_triangulation_angle_deg 4.0`, raise `--fusion.min_num_consistent 5` (6 total views), or set `--fusion.bounding_box xmin,ymin,zmin,xmax,ymax,zmax`.
 - **Uniform downsampling**: Set `--fusion.voxel_size 0.02` (overrides automatic GSD voxel sizing).
-- **Keep more points on low-texture walls**: Lower `--fusion.min_num_consistent 2` or `--fusion.min_triangulation_angle_deg 2.0`, and keep `--mvs.geom_consistency 1`.
+- **Keep more points on low-texture walls or sparse captures**: Lower `--fusion.min_num_consistent 2` (3 total views) or `--fusion.min_triangulation_angle_deg 2.0`, and keep `--mvs.geom_consistency 1`.
 
 ---
 
@@ -100,7 +100,7 @@ Cross-view deduplication (`fusion.deduplicate=True`) and triangulation-angle fil
 
 - Export `XLA_PYTHON_CLIENT_PREALLOCATE=false` before launching.
 - Set `--mvs.cache_size_gb 2.0 --fusion.cache_size_gb 2.0` to enable `DiskLRUArrayCache` streaming.
-- Lower `--mvs.max_image_size` (e.g., `640` or `480`).
+- Defaults (`--mvs.max_image_size 2400 --mvs.window_radius 5`) target high-resolution quality; for faster previews or smaller GPUs, lower resolution and patch radius (e.g., `--mvs.max_image_size 800 --mvs.window_radius 3`, or `640` / `480`).
 - Enable `BAConfig(matrix_free_jvp=True)` or `BAConfig(backend="caspar")` to cut peak Jacobian VRAM on large Bundle Adjustment problems.
 
 ---

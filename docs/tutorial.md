@@ -158,16 +158,16 @@ pallax ba \
 ### 第 5 步：稠密重建与表面网格化
 
 ```bash
-# 一键执行去畸变 + PatchMatch MVS + 跨视角去重融合 + 网格化
+# 一键执行去畸变 + PatchMatch MVS + 跨视角去重融合 + 网格化（默认即对齐 COLMAP 4.2.1 HIGH：2400px / r=5 / 5 视角融合）
 pallax dense \
   --images ws/images \
   --workspace ws \
   --config ws/config.json \
   --mesher both \
-  --mvs.max_image_size 800 \
+  --mvs.max_image_size 2400 \
   --mvs.num_iterations 5 \
   --mvs.geom_consistency 1 \
-  --fusion.min_num_consistent 2 \
+  --fusion.min_num_consistent 4 \
   --fusion.deduplicate 1
 
 # 或从已有 fused.ply 独立调整网格参数

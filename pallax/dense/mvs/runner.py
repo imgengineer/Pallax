@@ -180,6 +180,14 @@ def _multiscale_schedule(H: int, W: int, cfg: MVSConfig) -> Tuple[bool, int, int
     return use_coarse, coarse_iters, fine_iters
 
 
+def _resolve_ncc_sigma_spatial(cfg: MVSConfig, win_rad: int) -> np.float32:
+    """Resolve COLMAP ``sigma_spatial <= 0`` convention to ``float(window_radius)``."""
+    raw = float(cfg.ncc_sigma_spatial)
+    if not np.isfinite(raw) or raw <= 0.0:
+        return np.float32(float(win_rad))
+    return np.float32(raw)
+
+
 def _pad_chunk_np(arr_np: np.ndarray, target_n: int) -> np.ndarray:
     cur_n = arr_np.shape[0]
     if cur_n >= target_n:
@@ -205,7 +213,7 @@ def _run_patchmatch_lru(
     win_rad = max(1, int(cfg.window_radius))
     win_step = max(1, int(cfg.window_step))
     top_k = max(1, int(cfg.top_k_views))
-    sig_sp = np.float32(cfg.ncc_sigma_spatial)
+    sig_sp = _resolve_ncc_sigma_spatial(cfg, win_rad)
     sig_col = np.float32(cfg.ncc_sigma_color)
     g_w = np.float32(cfg.geom_consistency_weight)
     g_max = np.float32(cfg.geom_consistency_max_cost)
@@ -474,8 +482,9 @@ def _run_patchmatch_uniform_batched(
         elif src_valid_np is not None:
             src_pos_np[idx, :] = 0
 
-    # VRAM-bounded chunk size B_v (rounded to multiple of n_dev for SPMD sharding)
-    bytes_per_view = max(1, (100 + 8 * S_max) * H0 * W0)
+    # VRAM-bounded chunk size B_v (rounded to multiple of n_dev for SPMD sharding; accounts for bilateral weights)
+    win_side = 2 * win_rad + 1
+    bytes_per_view = max(1, (64 + 4 * win_side * win_side + 8 * S_max) * H0 * W0)
     per_dev_cap = max(1, min(16, (512 * 1024 * 1024) // bytes_per_view))
     max_bv = per_dev_cap * n_dev
     V_pad_dev = ((V + n_dev - 1) // n_dev) * n_dev
@@ -539,7 +548,7 @@ def _run_patchmatch_uniform_batched(
     all_grays_c_j, all_g_coarse_j, all_g_coarse_c_j = _prepare_mvs_gray_bank_gpu(
         all_grays_j, use_coarse
     )
-    sig_sp = np.float32(cfg.ncc_sigma_spatial)
+    sig_sp = _resolve_ncc_sigma_spatial(cfg, win_rad)
     sig_col = np.float32(cfg.ncc_sigma_color)
     g_max = np.float32(cfg.geom_consistency_max_cost)
 
@@ -705,7 +714,7 @@ def _run_patchmatch_heterogeneous(
     win_rad = max(1, int(cfg.window_radius))
     win_step = max(1, int(cfg.window_step))
     top_k = max(1, int(cfg.top_k_views))
-    sig_sp = np.float32(cfg.ncc_sigma_spatial)
+    sig_sp = _resolve_ncc_sigma_spatial(cfg, win_rad)
     sig_col = np.float32(cfg.ncc_sigma_color)
     g_w = np.float32(cfg.geom_consistency_weight)
     g_max = np.float32(cfg.geom_consistency_max_cost)
@@ -835,7 +844,8 @@ def _run_patchmatch_heterogeneous(
                     if src_hws_np is not None:
                         src_hws_np[gi, n_s:] = src_hws_np[gi, n_s - 1]
 
-        bytes_per_view = max(1, (100 + 8 * S_g) * max(H * W, Hs * Ws))
+        win_side = 2 * win_rad + 1
+        bytes_per_view = max(1, (64 + 4 * win_side * win_side + 8 * S_g) * max(H * W, Hs * Ws))
         max_bv = max(1, min(16, (512 * 1024 * 1024) // bytes_per_view))
         B_v = G_n if G_n <= max_bv else max_bv
 

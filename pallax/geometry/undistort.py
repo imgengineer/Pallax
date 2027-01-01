@@ -189,7 +189,7 @@ def undistort_views_batch(
     ts: List[np.ndarray],
     image_ids: List[int],
     names: List[str],
-    max_image_size: int = 800,
+    max_image_size: int = 2400,
     sharding=None,
 ) -> Dict[int, UndistortedView]:
     """Batched ``jax.vmap`` (and optional SPMD-sharded) pinhole undistortion for same-shape views.
@@ -323,7 +323,7 @@ def undistort_views_batch(
 def _prepare_undistort_params(
     rgb: np.ndarray,
     camera: Camera,
-    max_image_size: int = 800,
+    max_image_size: int = 2400,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
     """Compute scaled unified source intrinsics, destination pinhole K, and output dimensions."""
     rgb_arr = np.asarray(rgb)
@@ -369,7 +369,7 @@ def _enqueue_undistort_view(
     camera: Camera,
     R: np.ndarray,
     t: np.ndarray,
-    max_image_size: int = 800,
+    max_image_size: int = 2400,
 ):
     rgb_in, u_src_f32, K_dst, out_w, out_h = _prepare_undistort_params(rgb, camera, max_image_size)
     src_h, src_w = rgb_in.shape[:2]
@@ -389,7 +389,7 @@ def undistort_view(
     camera: Camera,
     R: np.ndarray,
     t: np.ndarray,
-    max_image_size: int = 800,
+    max_image_size: int = 2400,
 ) -> UndistortedView:
     """Undistort and resize a single view (any of the 12 COLMAP camera models) on GPU."""
     iid, nm, rgb_u8_j, gray_f_j, K_dst, R_in, t_in, out_w, out_h = _enqueue_undistort_view(
@@ -420,7 +420,7 @@ def _output_image_path(root: Path, name: str) -> Path:
 def undistort_reconstruction(
     rec: Reconstruction,
     image_dir: str | Path,
-    max_image_size: int = 800,
+    max_image_size: int = 2400,
     output_dir: Optional[str | Path] = None,
     loader_config: Optional[DataLoaderConfig] = None,
     cached_rgbs: Optional[Dict[int, np.ndarray]] = None,

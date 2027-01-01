@@ -158,16 +158,16 @@ pallax ba \
 ### Step 5: Dense PatchMatch MVS & Surface Meshing
 
 ```bash
-# Undistortion + PatchMatch MVS + deduplicated fusion + meshing
+# Undistortion + PatchMatch MVS + deduplicated fusion + meshing (defaults match COLMAP 4.2.1 HIGH: 2400px / r=5 / 5-view fusion)
 pallax dense \
   --images ws/images \
   --workspace ws \
   --config ws/config.json \
   --mesher both \
-  --mvs.max_image_size 800 \
+  --mvs.max_image_size 2400 \
   --mvs.num_iterations 5 \
   --mvs.geom_consistency 1 \
-  --fusion.min_num_consistent 2 \
+  --fusion.min_num_consistent 4 \
   --fusion.deduplicate 1
 
 # Re-mesh an existing fused.ply with custom parameters

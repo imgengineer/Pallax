@@ -125,29 +125,56 @@ if _HAS_CUTE_IMPORT:
             s_wdd = cutlass.Float32(0.0)
 
             # Pass 1: cancellation-free moments centered at ref_c (SFU ex2.approx ~1.3x faster)
-            for r_i in cutlass.range_constexpr(side):
-                dy = (r_i - radius) * step
-                ry = y + dy
-                if ry < 0:
-                    ry = cutlass.Int32(0)
-                elif ry >= H:
-                    ry = cutlass.Int32(H - 1)
-                dy2 = cutlass.Float32(float(dy * dy))
-                for c_i in cutlass.range_constexpr(side):
-                    dx = (c_i - radius) * step
-                    rx = gx + dx
-                    if rx < 0:
-                        rx = cutlass.Int32(0)
-                    elif rx >= W:
-                        rx = cutlass.Int32(W - 1)
-                    rp = ref[ry, rx]
-                    diff = rp - ref_c
-                    d2 = dy2 + cutlass.Float32(float(dx * dx))
-                    wb = ptx_ex2_approx(ptx_fma_f32(d2, scale_sp, (diff * diff) * scale_co))
-                    s_w = s_w + wb
-                    wd = wb * diff
-                    s_wd = s_wd + wd
-                    s_wdd = ptx_fma_f32(wd, diff, s_wdd)
+            if cutlass.const_expr(side >= 9):
+                for r1 in cutlass.range(side):
+                    dy1 = (r1 - radius) * step
+                    ry1_raw = y + dy1
+                    ry1 = cutlass.select_(
+                        ry1_raw < 0,
+                        cutlass.Int32(0),
+                        cutlass.select_(ry1_raw >= H, cutlass.Int32(H - 1), ry1_raw),
+                    )
+                    dy1_sq = dy1 * dy1
+                    for c1 in cutlass.range(side):
+                        dx1 = (c1 - radius) * step
+                        rx1_raw = gx + dx1
+                        rx1 = cutlass.select_(
+                            rx1_raw < 0,
+                            cutlass.Int32(0),
+                            cutlass.select_(rx1_raw >= W, cutlass.Int32(W - 1), rx1_raw),
+                        )
+                        rp1 = ref[ry1, rx1]
+                        df1 = rp1 - ref_c
+                        d21 = cutlass.Float32(dy1_sq + dx1 * dx1)
+                        wb1 = ptx_ex2_approx(ptx_fma_f32(d21, scale_sp, (df1 * df1) * scale_co))
+                        s_w = s_w + wb1
+                        wd1 = wb1 * df1
+                        s_wd = s_wd + wd1
+                        s_wdd = ptx_fma_f32(wd1, df1, s_wdd)
+            else:
+                for r_i in cutlass.range_constexpr(side):
+                    dy = (r_i - radius) * step
+                    ry = y + dy
+                    if ry < 0:
+                        ry = cutlass.Int32(0)
+                    elif ry >= H:
+                        ry = cutlass.Int32(H - 1)
+                    dy2 = cutlass.Float32(float(dy * dy))
+                    for c_i in cutlass.range_constexpr(side):
+                        dx = (c_i - radius) * step
+                        rx = gx + dx
+                        if rx < 0:
+                            rx = cutlass.Int32(0)
+                        elif rx >= W:
+                            rx = cutlass.Int32(W - 1)
+                        rp = ref[ry, rx]
+                        diff = rp - ref_c
+                        d2 = dy2 + cutlass.Float32(float(dx * dx))
+                        wb = ptx_ex2_approx(ptx_fma_f32(d2, scale_sp, (diff * diff) * scale_co))
+                        s_w = s_w + wb
+                        wd = wb * diff
+                        s_wd = s_wd + wd
+                        s_wdd = ptx_fma_f32(wd, diff, s_wdd)
 
             w_sum = cute.arch.fmax(s_w, cutlass.Float32(1e-8))
             inv_w_sum = ptx_rcp_nr1(w_sum)
@@ -162,29 +189,56 @@ if _HAS_CUTE_IMPORT:
             ok[c, y, col] = cutlass.select_(ref_ok, cutlass.Uint8(1), cutlass.Uint8(0))
 
             # Pass 2: L1-cached recompute & FP16 write
-            for r_i in cutlass.range_constexpr(side):
-                dy = (r_i - radius) * step
-                ry = y + dy
-                if ry < 0:
-                    ry = cutlass.Int32(0)
-                elif ry >= H:
-                    ry = cutlass.Int32(H - 1)
-                dy2 = cutlass.Float32(float(dy * dy))
-                for c_i in cutlass.range_constexpr(side):
-                    dx = (c_i - radius) * step
-                    rx = gx + dx
-                    if rx < 0:
-                        rx = cutlass.Int32(0)
-                    elif rx >= W:
-                        rx = cutlass.Int32(W - 1)
-                    rp = ref[ry, rx]
-                    diff = rp - ref_c
-                    d2 = dy2 + cutlass.Float32(float(dx * dx))
-                    wb = ptx_ex2_approx(ptx_fma_f32(d2, scale_sp, (diff * diff) * scale_co))
-                    wn_v = wb * inv_w_sum
-                    wrh_v = wn_v * (diff - mu_d) * inv_std_r
-                    wn[c, r_i, c_i, y, col] = cutlass.Float16(wn_v)
-                    wrh[c, r_i, c_i, y, col] = cutlass.Float16(wrh_v)
+            if cutlass.const_expr(side >= 9):
+                for r2 in cutlass.range(side):
+                    dy2_i = (r2 - radius) * step
+                    ry2_raw = y + dy2_i
+                    ry2 = cutlass.select_(
+                        ry2_raw < 0,
+                        cutlass.Int32(0),
+                        cutlass.select_(ry2_raw >= H, cutlass.Int32(H - 1), ry2_raw),
+                    )
+                    dy2_sq = dy2_i * dy2_i
+                    for c2 in cutlass.range(side):
+                        dx2 = (c2 - radius) * step
+                        rx2_raw = gx + dx2
+                        rx2 = cutlass.select_(
+                            rx2_raw < 0,
+                            cutlass.Int32(0),
+                            cutlass.select_(rx2_raw >= W, cutlass.Int32(W - 1), rx2_raw),
+                        )
+                        rp2 = ref[ry2, rx2]
+                        df2 = rp2 - ref_c
+                        d22 = cutlass.Float32(dy2_sq + dx2 * dx2)
+                        wb2 = ptx_ex2_approx(ptx_fma_f32(d22, scale_sp, (df2 * df2) * scale_co))
+                        wn2 = wb2 * inv_w_sum
+                        wrh2 = wn2 * (df2 - mu_d) * inv_std_r
+                        wn[c, r2, c2, y, col] = cutlass.Float16(wn2)
+                        wrh[c, r2, c2, y, col] = cutlass.Float16(wrh2)
+            else:
+                for r_i in cutlass.range_constexpr(side):
+                    dy = (r_i - radius) * step
+                    ry = y + dy
+                    if ry < 0:
+                        ry = cutlass.Int32(0)
+                    elif ry >= H:
+                        ry = cutlass.Int32(H - 1)
+                    dy2 = cutlass.Float32(float(dy * dy))
+                    for c_i in cutlass.range_constexpr(side):
+                        dx = (c_i - radius) * step
+                        rx = gx + dx
+                        if rx < 0:
+                            rx = cutlass.Int32(0)
+                        elif rx >= W:
+                            rx = cutlass.Int32(W - 1)
+                        rp = ref[ry, rx]
+                        diff = rp - ref_c
+                        d2 = dy2 + cutlass.Float32(float(dx * dx))
+                        wb = ptx_ex2_approx(ptx_fma_f32(d2, scale_sp, (diff * diff) * scale_co))
+                        wn_v = wb * inv_w_sum
+                        wrh_v = wn_v * (diff - mu_d) * inv_std_r
+                        wn[c, r_i, c_i, y, col] = cutlass.Float16(wn_v)
+                        wrh[c, r_i, c_i, y, col] = cutlass.Float16(wrh_v)
 
     @cute.jit
     def _cute_mvs_precompute_ref_bilateral_launch(
@@ -400,7 +454,31 @@ if _HAS_CUTE_IMPORT:
     ):
         """Fused 8x16 2D CTA dual-hypothesis PatchMatch MVS cost evaluator in CuTe DSL."""
         tidx, _, _ = cute.arch.thread_idx()
-        bidx, bidy, bidz = cute.arch.block_idx()
+        bidx_raw, bidy_raw, bidz = cute.arch.block_idx()
+        gdim_x, gdim_y, _ = cute.arch.grid_dim()
+        bidx = bidx_raw
+        bidy = bidy_raw
+        if gdim_y >= 8 and gdim_x >= 8:
+            # 2D planar-snake CTA swizzling (tile_width=8) matching plgpu.planar_snake L2 locality
+            lin_cta = bidy_raw * gdim_x + bidx_raw
+            n_full_x = gdim_x >> 3
+            rem_x = gdim_x & 7
+            strip_ctas = gdim_y << 3
+            full_ctas = n_full_x * strip_ctas
+            if lin_cta < full_ctas:
+                strip_i = lin_cta // strip_ctas
+                in_strip = lin_cta - strip_i * strip_ctas
+                row_f = in_strip >> 3
+                col_f = in_strip & 7
+                bidy = cutlass.select_((strip_i & 1) != 0, gdim_y - 1 - row_f, row_f)
+                bidx = (strip_i << 3) + col_f
+            else:
+                in_tail = lin_cta - full_ctas
+                rem_safe = cutlass.select_(rem_x > 0, rem_x, cutlass.Int32(1))
+                row_t = in_tail // rem_safe
+                col_t = in_tail - row_t * rem_safe
+                bidy = cutlass.select_((n_full_x & 1) != 0, gdim_y - 1 - row_t, row_t)
+                bidx = (n_full_x << 3) + col_t
 
         srcg_ndim = 4 if cutlass.const_expr(use_src_quads) else 3
         d0_t = slice_batch_view(g_d0, bidz, 2, batch_shape)
@@ -429,30 +507,59 @@ if _HAS_CUTE_IMPORT:
         W_half = d0_t.shape[1]
         side = 2 * radius + 1
         n_taps = side * side
+        coop_dual = radius >= 5
+        smem_cols = 64 if cutlass.const_expr(coop_dual) else 128
+        tk_hyps = 1 if cutlass.const_expr(coop_dual) else 2
         is_sum_mode = k_eff == S
         use_smem_tk = (not is_sum_mode) and (k_eff > 4)
         smem_tk_slots = k_eff if cutlass.const_expr(use_smem_tk) else 1
 
         smem = cmem.SmemAllocator()
-        # 32-bit packed bank-conflict-free bilateral weights (12.8 KB for 5x5 -> leaves 92 KB L1/TEX at 6 CTAs/SM!)
+        # 32-bit packed bank-conflict-free bilateral weights:
+        #   r<=4 (8x16): (n_taps, 128) uint32 (<= 40.5 KB)
+        #   r=5..6 (8x8 coop_dual, 2 threads/pixel): (n_taps, 64) uint32 (30.25 KB at r=5, 42.25 KB at r=6)
         s_w = smem.allocate_tensor(
-            cutlass.Uint32, cute.make_layout((n_taps, 128), stride=(128, 1)), byte_alignment=16
+            cutlass.Uint32, cute.make_layout((n_taps, smem_cols), stride=(smem_cols, 1)), byte_alignment=16
         )
-        # Only allocate Top-K SMEM when k_eff > 4 (k_eff <= 4 & sum mode stay in 8 registers)
+        # Only allocate Top-K SMEM when k_eff > 4 (k_eff <= 4 & sum mode stay in registers)
         s_tk = (
             smem.allocate_tensor(
                 cutlass.Float32,
-                cute.make_layout((2, smem_tk_slots, 128), stride=(smem_tk_slots * 128, 128, 1)),
+                cute.make_layout((tk_hyps, smem_tk_slots, 128), stride=(smem_tk_slots * 128, 128, 1)),
                 byte_alignment=16,
             )
             if cutlass.const_expr(use_smem_tk)
             else s_w
         )
 
-        ly = tidx >> 4
-        lx = tidx & 15
-        y = bidy * 8 + ly
-        col = bidx * 16 + lx
+        if cutlass.const_expr(coop_dual):
+            h_my = tidx >> 6
+            is_h0_my = h_my == 0
+            smem_c = tidx & 63
+            ly = smem_c >> 3
+            lx = smem_c & 7
+            y = bidy * 8 + ly
+            col = bidx * 8 + lx
+            # Cooperative stride-2 bilateral SMEM staging BEFORE unconditional CTA sync_threads()
+            if y < H_half and col < W_half:
+                if rok_t[y, col] != cutlass.Uint8(0):
+                    for k_r in cutlass.range((side + 1) // 2):
+                        ri_s = k_r * 2 + h_my
+                        if ri_s < side:
+                            row_bs = ri_s * side
+                            for ci_s in cutlass.range(side):
+                                s_w[row_bs + ci_s, smem_c] = ptx_pack_f16x2_u32(
+                                    wn_t[ri_s, ci_s, y, col], wrh_t[ri_s, ci_s, y, col]
+                                )
+            cute.arch.sync_threads()
+        else:
+            h_my = cutlass.Int32(0)
+            is_h0_my = cutlass.Boolean(True)
+            smem_c = tidx
+            ly = tidx >> 4
+            lx = tidx & 15
+            y = bidy * 8 + ly
+            col = bidx * 16 + lx
 
         if y < H_half and col < W_half:
             f_zero = cutlass.Float32(0.0)
@@ -492,13 +599,14 @@ if _HAS_CUTE_IMPORT:
                 else cutlass.Float32(1e6)
             )
 
-            # Stage bilateral weights into 32-bit packed SMEM once per pixel
-            if ref_ok:
-                for ri in cutlass.range_constexpr(side):
-                    for ci in cutlass.range_constexpr(side):
-                        wn_h = wn_t[ri, ci, y, col]
-                        wrh_h = wrh_t[ri, ci, y, col]
-                        s_w[ri * side + ci, tidx] = ptx_pack_f16x2_u32(wn_h, wrh_h)
+            if cutlass.const_expr(not coop_dual):
+                # Stage bilateral weights into 32-bit packed SMEM once per pixel
+                if ref_ok:
+                    for ri in cutlass.range_constexpr(side):
+                        for ci in cutlass.range_constexpr(side):
+                            wn_h = wn_t[ri, ci, y, col]
+                            wrh_h = wrh_t[ri, ci, y, col]
+                            s_w[ri * side + ci, smem_c] = ptx_pack_f16x2_u32(wn_h, wrh_h)
 
             # Valid source count
             k_act = cutlass.Int32(k_eff)
@@ -514,30 +622,57 @@ if _HAS_CUTE_IMPORT:
                 k_den = cutlass.select_(k_act > cutlass.Int32(1), k_act, cutlass.Int32(1))
                 inv_k = f_one / cutlass.Float32(k_den)
 
-            # Load both plane hypotheses (d0/d1 die immediately; reloaded from L1 only inside use_geom)
-            d0 = d0_t[y, col]
-            nx0 = n0_t[y, col, 0]
-            ny0 = n0_t[y, col, 1]
-            nz0 = n0_t[y, col, 2]
-            ndr0 = nx0 * rx + ny0 * ry + nz0
-            fok0 = (ndr0 < f_neg008) and ref_ok
-            D_pl0 = d0 * ndr0
-            inv_D0 = f_one / cutlass.select_(cute.math.absf(D_pl0) > f_eps6, D_pl0, f_neg_eps6)
-            inv_d0 = f_one / cute.arch.fmax(d0, f_eps6)
-            nxD0 = nx0 * inv_D0
-            nyD0 = ny0 * inv_D0
+            # Load plane hypotheses (in coop_dual mode, each thread loads ONLY its warp-uniform hypothesis)
+            if cutlass.const_expr(coop_dual):
+                d0 = f_zero
+                nx0 = f_zero
+                ny0 = f_zero
+                nz0 = f_neg1
+                if is_h0_my:
+                    d0 = d0_t[y, col]
+                    nx0 = n0_t[y, col, 0]
+                    ny0 = n0_t[y, col, 1]
+                    nz0 = n0_t[y, col, 2]
+                else:
+                    d0 = d1_t[y, col]
+                    nx0 = n1_t[y, col, 0]
+                    ny0 = n1_t[y, col, 1]
+                    nz0 = n1_t[y, col, 2]
+                ndr0 = nx0 * rx + ny0 * ry + nz0
+                fok0 = (ndr0 < f_neg008) and ref_ok
+                D_pl0 = d0 * ndr0
+                inv_D0 = f_one / cutlass.select_(cute.math.absf(D_pl0) > f_eps6, D_pl0, f_neg_eps6)
+                inv_d0 = f_one / cute.arch.fmax(d0, f_eps6)
+                nxD0 = nx0 * inv_D0
+                nyD0 = ny0 * inv_D0
+                fok1 = fok0
+                inv_d1 = inv_d0
+                nxD1 = nxD0
+                nyD1 = nyD0
+            else:
+                d0 = d0_t[y, col]
+                nx0 = n0_t[y, col, 0]
+                ny0 = n0_t[y, col, 1]
+                nz0 = n0_t[y, col, 2]
+                ndr0 = nx0 * rx + ny0 * ry + nz0
+                fok0 = (ndr0 < f_neg008) and ref_ok
+                D_pl0 = d0 * ndr0
+                inv_D0 = f_one / cutlass.select_(cute.math.absf(D_pl0) > f_eps6, D_pl0, f_neg_eps6)
+                inv_d0 = f_one / cute.arch.fmax(d0, f_eps6)
+                nxD0 = nx0 * inv_D0
+                nyD0 = ny0 * inv_D0
 
-            d1 = d1_t[y, col]
-            nx1 = n1_t[y, col, 0]
-            ny1 = n1_t[y, col, 1]
-            nz1 = n1_t[y, col, 2]
-            ndr1 = nx1 * rx + ny1 * ry + nz1
-            fok1 = (ndr1 < f_neg008) and ref_ok
-            D_pl1 = d1 * ndr1
-            inv_D1 = f_one / cutlass.select_(cute.math.absf(D_pl1) > f_eps6, D_pl1, f_neg_eps6)
-            inv_d1 = f_one / cute.arch.fmax(d1, f_eps6)
-            nxD1 = nx1 * inv_D1
-            nyD1 = ny1 * inv_D1
+                d1 = d1_t[y, col]
+                nx1 = n1_t[y, col, 0]
+                ny1 = n1_t[y, col, 1]
+                nz1 = n1_t[y, col, 2]
+                ndr1 = nx1 * rx + ny1 * ry + nz1
+                fok1 = (ndr1 < f_neg008) and ref_ok
+                D_pl1 = d1 * ndr1
+                inv_D1 = f_one / cutlass.select_(cute.math.absf(D_pl1) > f_eps6, D_pl1, f_neg_eps6)
+                inv_d1 = f_one / cute.arch.fmax(d1, f_eps6)
+                nxD1 = nx1 * inv_D1
+                nyD1 = ny1 * inv_D1
 
             fill_tk = sentinel if cutlass.const_expr(has_src_valid) else init_fill
             init_acc_v = f_zero if cutlass.const_expr(is_sum_mode) else fill_tk
@@ -548,11 +683,16 @@ if _HAS_CUTE_IMPORT:
             if cutlass.const_expr(use_smem_tk):
                 for slot in cutlass.range_constexpr(k_eff):
                     s_tk[0, slot, tidx] = init_acc_v
-                    s_tk[1, slot, tidx] = init_acc_v
+                    if cutlass.const_expr(not coop_dual):
+                        s_tk[1, slot, tidx] = init_acc_v
 
             srcg_base = srcg_t.iterator.toint()
 
-            run_sources = cutlass.Boolean(True) if cutlass.const_expr(use_geom) else (fok0 or fok1)
+            run_sources = (
+                cutlass.Boolean(True)
+                if cutlass.const_expr(use_geom)
+                else (fok0 if cutlass.const_expr(coop_dual) else (fok0 or fok1))
+            )
             if run_sources:
                 for s_idx in cutlass.range(S):
                     ok_sv = cutlass.Boolean(True)
@@ -585,16 +725,16 @@ if _HAS_CUTE_IMPORT:
                         bqy = R10 * rx + R11 * ry + R12
                         bqz = R20 * rx + R21 * ry + R22
 
-                        # Runtime 2-iteration hypothesis loop: halves PTX code size & live registers!
-                        for h_slot in cutlass.range(2):
-                            is_h0 = h_slot == 0
-                            fok_h = cutlass.select_(is_h0, fok0, fok1)
+                        # 1 hypothesis/thread when coop_dual, else 2-iteration runtime loop
+                        for h_slot in cutlass.range(1 if cutlass.const_expr(coop_dual) else 2):
+                            is_h0 = cutlass.Boolean(True) if cutlass.const_expr(coop_dual) else (h_slot == 0)
+                            fok_h = fok0 if cutlass.const_expr(coop_dual) else cutlass.select_(is_h0, fok0, fok1)
 
                             do_h = cutlass.Boolean(True) if cutlass.const_expr(use_geom) else fok_h
                             if do_h:
-                                inv_dh = cutlass.select_(is_h0, inv_d0, inv_d1)
-                                nxDh = cutlass.select_(is_h0, nxD0, nxD1)
-                                nyDh = cutlass.select_(is_h0, nyD0, nyD1)
+                                inv_dh = inv_d0 if cutlass.const_expr(coop_dual) else cutlass.select_(is_h0, inv_d0, inv_d1)
+                                nxDh = nxD0 if cutlass.const_expr(coop_dual) else cutlass.select_(is_h0, nxD0, nxD1)
+                                nyDh = nyD0 if cutlass.const_expr(coop_dual) else cutlass.select_(is_h0, nyD0, nyD1)
                                 fx_raw = srcK_t[s_idx, 0, 0]
                                 fy_raw = srcK_t[s_idx, 1, 1]
                                 fx_s = cutlass.select_(cute.math.absf(fx_raw) > f_eps6, fx_raw, f_one)
@@ -752,6 +892,161 @@ if _HAS_CUTE_IMPORT:
                                                     uk_c = uk_c + hx_u
                                                     vk_c = vk_c + hx_v
                                                     wk_c = wk_c + hx_w
+                                        elif cutlass.const_expr(use_src_quads):
+                                            # 4-way chunked decoupled MLP for 7x7..13x13 (side is odd -> rem_col in {1, 3})
+                                            n_full_col = (side // 4) * 4
+                                            rem_col = side - n_full_col
+                                            uk_q, vk_q, wk_q = ru, rv, rw
+                                            for c_blk in cutlass.range(0, n_full_col, 4):
+                                                w_ok_q0 = wk_q > f_eps4
+                                                iw_q0 = ptx_rcp_nr1(cutlass.select_(w_ok_q0, wk_q, f_eps4))
+                                                u_q0 = uk_q * iw_q0
+                                                v_q0 = vk_q * iw_q0
+                                                ib_q0 = w_ok_q0 and (u_q0 >= f_zero) and (u_q0 <= max_x_f) and (v_q0 >= f_zero) and (v_q0 <= max_y_f)
+                                                x_q0 = cutlass.Int32(u_q0)
+                                                y_q0 = cutlass.Int32(v_q0)
+                                                wx_q0 = u_q0 - cutlass.Float32(x_q0)
+                                                wy_q0 = v_q0 - cutlass.Float32(y_q0)
+                                                p_q0a, p_q0b = ptx_ld_global_nc_u32x2_pred_plane(
+                                                    plane_quad_addr, y_q0 * Ws + x_q0, cutlass.select_(ib_q0, cutlass.Int32(1), cutlass.Int32(0))
+                                                )
+
+                                                uk_q1, vk_q1, wk_q1 = uk_q + hx_u, vk_q + hx_v, wk_q + hx_w
+                                                w_ok_q1 = wk_q1 > f_eps4
+                                                iw_q1 = ptx_rcp_nr1(cutlass.select_(w_ok_q1, wk_q1, f_eps4))
+                                                u_q1 = uk_q1 * iw_q1
+                                                v_q1 = vk_q1 * iw_q1
+                                                ib_q1 = w_ok_q1 and (u_q1 >= f_zero) and (u_q1 <= max_x_f) and (v_q1 >= f_zero) and (v_q1 <= max_y_f)
+                                                x_q1 = cutlass.Int32(u_q1)
+                                                y_q1 = cutlass.Int32(v_q1)
+                                                wx_q1 = u_q1 - cutlass.Float32(x_q1)
+                                                wy_q1 = v_q1 - cutlass.Float32(y_q1)
+                                                p_q1a, p_q1b = ptx_ld_global_nc_u32x2_pred_plane(
+                                                    plane_quad_addr, y_q1 * Ws + x_q1, cutlass.select_(ib_q1, cutlass.Int32(1), cutlass.Int32(0))
+                                                )
+
+                                                uk_q2, vk_q2, wk_q2 = uk_q1 + hx_u, vk_q1 + hx_v, wk_q1 + hx_w
+                                                w_ok_q2 = wk_q2 > f_eps4
+                                                iw_q2 = ptx_rcp_nr1(cutlass.select_(w_ok_q2, wk_q2, f_eps4))
+                                                u_q2 = uk_q2 * iw_q2
+                                                v_q2 = vk_q2 * iw_q2
+                                                ib_q2 = w_ok_q2 and (u_q2 >= f_zero) and (u_q2 <= max_x_f) and (v_q2 >= f_zero) and (v_q2 <= max_y_f)
+                                                x_q2 = cutlass.Int32(u_q2)
+                                                y_q2 = cutlass.Int32(v_q2)
+                                                wx_q2 = u_q2 - cutlass.Float32(x_q2)
+                                                wy_q2 = v_q2 - cutlass.Float32(y_q2)
+                                                p_q2a, p_q2b = ptx_ld_global_nc_u32x2_pred_plane(
+                                                    plane_quad_addr, y_q2 * Ws + x_q2, cutlass.select_(ib_q2, cutlass.Int32(1), cutlass.Int32(0))
+                                                )
+
+                                                uk_q3, vk_q3, wk_q3 = uk_q2 + hx_u, vk_q2 + hx_v, wk_q2 + hx_w
+                                                w_ok_q3 = wk_q3 > f_eps4
+                                                iw_q3 = ptx_rcp_nr1(cutlass.select_(w_ok_q3, wk_q3, f_eps4))
+                                                u_q3 = uk_q3 * iw_q3
+                                                v_q3 = vk_q3 * iw_q3
+                                                ib_q3 = w_ok_q3 and (u_q3 >= f_zero) and (u_q3 <= max_x_f) and (v_q3 >= f_zero) and (v_q3 <= max_y_f)
+                                                x_q3 = cutlass.Int32(u_q3)
+                                                y_q3 = cutlass.Int32(v_q3)
+                                                wx_q3 = u_q3 - cutlass.Float32(x_q3)
+                                                wy_q3 = v_q3 - cutlass.Float32(y_q3)
+                                                p_q3a, p_q3b = ptx_ld_global_nc_u32x2_pred_plane(
+                                                    plane_quad_addr, y_q3 * Ws + x_q3, cutlass.select_(ib_q3, cutlass.Int32(1), cutlass.Int32(0))
+                                                )
+
+                                                tap_blk = row_tap_base + c_blk
+                                                for ib_k, pa_k, pb_k, wx_k, wy_k, j_k in (
+                                                    (ib_q0, p_q0a, p_q0b, wx_q0, wy_q0, 0),
+                                                    (ib_q1, p_q1a, p_q1b, wx_q1, wy_q1, 1),
+                                                    (ib_q2, p_q2a, p_q2b, wx_q2, wy_q2, 2),
+                                                    (ib_q3, p_q3a, p_q3b, wx_q3, wy_q3, 3),
+                                                ):
+                                                    wn_k, wrh_k = ptx_unpack_f16x2_as_f32(s_w[tap_blk + j_k, smem_c])
+                                                    s_val = cutlass.select_(ib_k, ptx_bilinear_from_u32x2(pa_k, pb_k, wx_k, wy_k), f_zero)
+                                                    sv = sv + cutlass.select_(ib_k, f_one, f_zero)
+                                                    ws_v = wn_k * s_val
+                                                    ss = ss + ws_v
+                                                    sss = sss + ws_v * s_val
+                                                    srs = srs + wrh_k * s_val
+
+                                                uk_q = uk_q3 + hx_u
+                                                vk_q = vk_q3 + hx_v
+                                                wk_q = wk_q3 + hx_w
+
+                                            if cutlass.const_expr(rem_col == 3):
+                                                w_ok_t0 = wk_q > f_eps4
+                                                iw_t0 = ptx_rcp_nr1(cutlass.select_(w_ok_t0, wk_q, f_eps4))
+                                                u_t0 = uk_q * iw_t0
+                                                v_t0 = vk_q * iw_t0
+                                                ib_t0 = w_ok_t0 and (u_t0 >= f_zero) and (u_t0 <= max_x_f) and (v_t0 >= f_zero) and (v_t0 <= max_y_f)
+                                                x_t0 = cutlass.Int32(u_t0)
+                                                y_t0 = cutlass.Int32(v_t0)
+                                                wx_t0 = u_t0 - cutlass.Float32(x_t0)
+                                                wy_t0 = v_t0 - cutlass.Float32(y_t0)
+                                                p_t0a, p_t0b = ptx_ld_global_nc_u32x2_pred_plane(
+                                                    plane_quad_addr, y_t0 * Ws + x_t0, cutlass.select_(ib_t0, cutlass.Int32(1), cutlass.Int32(0))
+                                                )
+
+                                                uk_t1, vk_t1, wk_t1 = uk_q + hx_u, vk_q + hx_v, wk_q + hx_w
+                                                w_ok_t1 = wk_t1 > f_eps4
+                                                iw_t1 = ptx_rcp_nr1(cutlass.select_(w_ok_t1, wk_t1, f_eps4))
+                                                u_t1 = uk_t1 * iw_t1
+                                                v_t1 = vk_t1 * iw_t1
+                                                ib_t1 = w_ok_t1 and (u_t1 >= f_zero) and (u_t1 <= max_x_f) and (v_t1 >= f_zero) and (v_t1 <= max_y_f)
+                                                x_t1 = cutlass.Int32(u_t1)
+                                                y_t1 = cutlass.Int32(v_t1)
+                                                wx_t1 = u_t1 - cutlass.Float32(x_t1)
+                                                wy_t1 = v_t1 - cutlass.Float32(y_t1)
+                                                p_t1a, p_t1b = ptx_ld_global_nc_u32x2_pred_plane(
+                                                    plane_quad_addr, y_t1 * Ws + x_t1, cutlass.select_(ib_t1, cutlass.Int32(1), cutlass.Int32(0))
+                                                )
+
+                                                uk_t2, vk_t2, wk_t2 = uk_t1 + hx_u, vk_t1 + hx_v, wk_t1 + hx_w
+                                                w_ok_t2 = wk_t2 > f_eps4
+                                                iw_t2 = ptx_rcp_nr1(cutlass.select_(w_ok_t2, wk_t2, f_eps4))
+                                                u_t2 = uk_t2 * iw_t2
+                                                v_t2 = vk_t2 * iw_t2
+                                                ib_t2 = w_ok_t2 and (u_t2 >= f_zero) and (u_t2 <= max_x_f) and (v_t2 >= f_zero) and (v_t2 <= max_y_f)
+                                                x_t2 = cutlass.Int32(u_t2)
+                                                y_t2 = cutlass.Int32(v_t2)
+                                                wx_t2 = u_t2 - cutlass.Float32(x_t2)
+                                                wy_t2 = v_t2 - cutlass.Float32(y_t2)
+                                                p_t2a, p_t2b = ptx_ld_global_nc_u32x2_pred_plane(
+                                                    plane_quad_addr, y_t2 * Ws + x_t2, cutlass.select_(ib_t2, cutlass.Int32(1), cutlass.Int32(0))
+                                                )
+
+                                                tap_tail = row_tap_base + n_full_col
+                                                for ib_k, pa_k, pb_k, wx_k, wy_k, j_k in (
+                                                    (ib_t0, p_t0a, p_t0b, wx_t0, wy_t0, 0),
+                                                    (ib_t1, p_t1a, p_t1b, wx_t1, wy_t1, 1),
+                                                    (ib_t2, p_t2a, p_t2b, wx_t2, wy_t2, 2),
+                                                ):
+                                                    wn_k, wrh_k = ptx_unpack_f16x2_as_f32(s_w[tap_tail + j_k, smem_c])
+                                                    s_val = cutlass.select_(ib_k, ptx_bilinear_from_u32x2(pa_k, pb_k, wx_k, wy_k), f_zero)
+                                                    sv = sv + cutlass.select_(ib_k, f_one, f_zero)
+                                                    ws_v = wn_k * s_val
+                                                    ss = ss + ws_v
+                                                    sss = sss + ws_v * s_val
+                                                    srs = srs + wrh_k * s_val
+                                            elif cutlass.const_expr(rem_col == 1):
+                                                w_ok_s0 = wk_q > f_eps4
+                                                iw_s0 = ptx_rcp_nr1(cutlass.select_(w_ok_s0, wk_q, f_eps4))
+                                                u_s0 = uk_q * iw_s0
+                                                v_s0 = vk_q * iw_s0
+                                                ib_s0 = w_ok_s0 and (u_s0 >= f_zero) and (u_s0 <= max_x_f) and (v_s0 >= f_zero) and (v_s0 <= max_y_f)
+                                                x_s0 = cutlass.Int32(u_s0)
+                                                y_s0 = cutlass.Int32(v_s0)
+                                                wx_s0 = u_s0 - cutlass.Float32(x_s0)
+                                                wy_s0 = v_s0 - cutlass.Float32(y_s0)
+                                                p_s0a, p_s0b = ptx_ld_global_nc_u32x2_pred_plane(
+                                                    plane_quad_addr, y_s0 * Ws + x_s0, cutlass.select_(ib_s0, cutlass.Int32(1), cutlass.Int32(0))
+                                                )
+                                                wn_s0, wrh_s0 = ptx_unpack_f16x2_as_f32(s_w[row_tap_base + n_full_col, smem_c])
+                                                sv_s0 = cutlass.select_(ib_s0, ptx_bilinear_from_u32x2(p_s0a, p_s0b, wx_s0, wy_s0), f_zero)
+                                                sv = sv + cutlass.select_(ib_s0, f_one, f_zero)
+                                                ws_s0 = wn_s0 * sv_s0
+                                                ss = ss + ws_s0
+                                                sss = sss + ws_s0 * sv_s0
+                                                srs = srs + wrh_s0 * sv_s0
                                         else:
                                             uk_c, vk_c, wk_c = ru, rv, rw
                                             for c_i in cutlass.range(side):
@@ -762,9 +1057,9 @@ if _HAS_CUTE_IMPORT:
                                                 in_b = w_ok and (u >= f_zero) and (u <= max_x_f) and (v >= f_zero) and (v <= max_y_f)
                                                 if in_b:
                                                     s_val = _bilinear_sample_cute(
-                                                        srcg_base, src_base64, u, v, max_xi, max_yi, Ws, True, use_src_quads
+                                                        srcg_base, src_base64, u, v, max_xi, max_yi, Ws, True, False
                                                     )
-                                                    wn_k, wrh_k = ptx_unpack_f16x2_as_f32(s_w[row_tap_base + c_i, tidx])
+                                                    wn_k, wrh_k = ptx_unpack_f16x2_as_f32(s_w[row_tap_base + c_i, smem_c])
                                                     sv = sv + f_one
                                                     ws_v = wn_k * s_val
                                                     ss = ss + ws_v
@@ -784,7 +1079,8 @@ if _HAS_CUTE_IMPORT:
                                     c_val = cutlass.select_(good, f_one - ncc, f_two)
 
                                 if cutlass.const_expr(use_geom):
-                                    d_h = d0_t[y, col] if is_h0 else d1_t[y, col]
+                                    is_h0_geom = is_h0_my if cutlass.const_expr(coop_dual) else is_h0
+                                    d_h = d0_t[y, col] if is_h0_geom else d1_t[y, col]
                                     geom_w = gpar_t[0]
                                     geom_max = gpar_t[1]
                                     z_src = d_h * hc_w
@@ -830,13 +1126,29 @@ if _HAS_CUTE_IMPORT:
 
                                 c_s = cutlass.select_(_is_finite_f32(c_val), cute.arch.fmin(c_val, init_fill), init_fill)
                                 if cutlass.const_expr(is_sum_mode):
-                                    if is_h0:
+                                    if cutlass.const_expr(coop_dual):
+                                        a0 = a0 + c_s
+                                    elif is_h0:
                                         a0 = a0 + c_s
                                     else:
                                         b0 = b0 + c_s
                                 elif cutlass.const_expr(not use_smem_tk):
                                     cur = cutlass.select_(_is_finite_f32(c_s), c_s, sentinel)
-                                    if is_h0:
+                                    if cutlass.const_expr(coop_dual):
+                                        t_v = cute.arch.fmin(a0, cur)
+                                        cur = cute.arch.fmax(a0, cur)
+                                        a0 = t_v
+                                        if cutlass.const_expr(k_eff >= 2):
+                                            t_v = cute.arch.fmin(a1, cur)
+                                            cur = cute.arch.fmax(a1, cur)
+                                            a1 = t_v
+                                        if cutlass.const_expr(k_eff >= 3):
+                                            t_v = cute.arch.fmin(a2, cur)
+                                            cur = cute.arch.fmax(a2, cur)
+                                            a2 = t_v
+                                        if cutlass.const_expr(k_eff >= 4):
+                                            a3 = cute.arch.fmin(a3, cur)
+                                    elif is_h0:
                                         t_v = cute.arch.fmin(a0, cur)
                                         cur = cute.arch.fmax(a0, cur)
                                         a0 = t_v
@@ -871,59 +1183,103 @@ if _HAS_CUTE_IMPORT:
                                         s_tk[h_slot, slot, tidx] = cute.arch.fmin(tv, cur)
                                         cur = cute.arch.fmax(tv, cur)
 
-            # Finalize both hypotheses
-            out0_v = init_fill
-            out1_v = init_fill
-            if run_sources:
-                for h_slot in cutlass.range_constexpr(2):
-                    fok_h = fok0 if cutlass.const_expr(h_slot == 0) else fok1
+            # Finalize and store hypothesis outputs
+            if cutlass.const_expr(coop_dual):
+                out_my = init_fill
+                if run_sources:
                     if cutlass.const_expr(is_sum_mode):
-                        raw_s = a0 if cutlass.const_expr(h_slot == 0) else b0
-                        out_h = raw_s * inv_k
+                        out_h = a0 * inv_k
                         res_h = cutlass.select_(has_any, out_h, init_fill) if cutlass.const_expr(has_src_valid) else out_h
                     elif cutlass.const_expr(not use_smem_tk):
-                        v0 = a0 if cutlass.const_expr(h_slot == 0) else b0
-                        v1 = a1 if cutlass.const_expr(h_slot == 0) else b1
-                        v2 = a2 if cutlass.const_expr(h_slot == 0) else b2
-                        v3 = a3 if cutlass.const_expr(h_slot == 0) else b3
                         if cutlass.const_expr(not has_src_valid):
-                            s_acc = v0
+                            s_acc = a0
                             if cutlass.const_expr(k_eff >= 2):
-                                s_acc = s_acc + v1
+                                s_acc = s_acc + a1
                             if cutlass.const_expr(k_eff >= 3):
-                                s_acc = s_acc + v2
+                                s_acc = s_acc + a2
                             if cutlass.const_expr(k_eff >= 4):
-                                s_acc = s_acc + v3
+                                s_acc = s_acc + a3
                             res_h = s_acc * inv_k
                         else:
-                            s_acc = cutlass.select_(cutlass.Int32(0) < k_act, v0, f_zero)
+                            s_acc = cutlass.select_(cutlass.Int32(0) < k_act, a0, f_zero)
                             if cutlass.const_expr(k_eff >= 2):
-                                s_acc = s_acc + cutlass.select_(cutlass.Int32(1) < k_act, v1, f_zero)
+                                s_acc = s_acc + cutlass.select_(cutlass.Int32(1) < k_act, a1, f_zero)
                             if cutlass.const_expr(k_eff >= 3):
-                                s_acc = s_acc + cutlass.select_(cutlass.Int32(2) < k_act, v2, f_zero)
+                                s_acc = s_acc + cutlass.select_(cutlass.Int32(2) < k_act, a2, f_zero)
                             if cutlass.const_expr(k_eff >= 4):
-                                s_acc = s_acc + cutlass.select_(cutlass.Int32(3) < k_act, v3, f_zero)
+                                s_acc = s_acc + cutlass.select_(cutlass.Int32(3) < k_act, a3, f_zero)
                             res_h = cutlass.select_(has_any, s_acc * inv_k, init_fill)
                     elif cutlass.const_expr(not has_src_valid):
-                        s_acc = s_tk[h_slot, 0, tidx]
+                        s_acc = s_tk[0, 0, tidx]
                         for slot in cutlass.range_constexpr(1, k_eff):
-                            s_acc = s_acc + s_tk[h_slot, slot, tidx]
+                            s_acc = s_acc + s_tk[0, slot, tidx]
                         res_h = s_acc * inv_k
                     else:
                         s_acc = f_zero
                         for slot in cutlass.range_constexpr(k_eff):
                             use_slot = cutlass.Int32(slot) < k_act
-                            s_acc = s_acc + cutlass.select_(use_slot, s_tk[h_slot, slot, tidx], f_zero)
+                            s_acc = s_acc + cutlass.select_(use_slot, s_tk[0, slot, tidx], f_zero)
                         res_h = cutlass.select_(has_any, s_acc * inv_k, init_fill)
                     if cutlass.const_expr(not use_geom):
-                        res_h = cutlass.select_(fok_h, res_h, init_fill)
-                    if cutlass.const_expr(h_slot == 0):
-                        out0_v = res_h
-                    else:
-                        out1_v = res_h
+                        res_h = cutlass.select_(fok0, res_h, init_fill)
+                    out_my = res_h
+                if is_h0_my:
+                    out0_t[y, col] = out_my
+                else:
+                    out1_t[y, col] = out_my
+            else:
+                out0_v = init_fill
+                out1_v = init_fill
+                if run_sources:
+                    for h_slot in cutlass.range_constexpr(2):
+                        fok_h = fok0 if cutlass.const_expr(h_slot == 0) else fok1
+                        if cutlass.const_expr(is_sum_mode):
+                            raw_s = a0 if cutlass.const_expr(h_slot == 0) else b0
+                            out_h = raw_s * inv_k
+                            res_h = cutlass.select_(has_any, out_h, init_fill) if cutlass.const_expr(has_src_valid) else out_h
+                        elif cutlass.const_expr(not use_smem_tk):
+                            v0 = a0 if cutlass.const_expr(h_slot == 0) else b0
+                            v1 = a1 if cutlass.const_expr(h_slot == 0) else b1
+                            v2 = a2 if cutlass.const_expr(h_slot == 0) else b2
+                            v3 = a3 if cutlass.const_expr(h_slot == 0) else b3
+                            if cutlass.const_expr(not has_src_valid):
+                                s_acc = v0
+                                if cutlass.const_expr(k_eff >= 2):
+                                    s_acc = s_acc + v1
+                                if cutlass.const_expr(k_eff >= 3):
+                                    s_acc = s_acc + v2
+                                if cutlass.const_expr(k_eff >= 4):
+                                    s_acc = s_acc + v3
+                                res_h = s_acc * inv_k
+                            else:
+                                s_acc = cutlass.select_(cutlass.Int32(0) < k_act, v0, f_zero)
+                                if cutlass.const_expr(k_eff >= 2):
+                                    s_acc = s_acc + cutlass.select_(cutlass.Int32(1) < k_act, v1, f_zero)
+                                if cutlass.const_expr(k_eff >= 3):
+                                    s_acc = s_acc + cutlass.select_(cutlass.Int32(2) < k_act, v2, f_zero)
+                                if cutlass.const_expr(k_eff >= 4):
+                                    s_acc = s_acc + cutlass.select_(cutlass.Int32(3) < k_act, v3, f_zero)
+                                res_h = cutlass.select_(has_any, s_acc * inv_k, init_fill)
+                        elif cutlass.const_expr(not has_src_valid):
+                            s_acc = s_tk[h_slot, 0, tidx]
+                            for slot in cutlass.range_constexpr(1, k_eff):
+                                s_acc = s_acc + s_tk[h_slot, slot, tidx]
+                            res_h = s_acc * inv_k
+                        else:
+                            s_acc = f_zero
+                            for slot in cutlass.range_constexpr(k_eff):
+                                use_slot = cutlass.Int32(slot) < k_act
+                                s_acc = s_acc + cutlass.select_(use_slot, s_tk[h_slot, slot, tidx], f_zero)
+                            res_h = cutlass.select_(has_any, s_acc * inv_k, init_fill)
+                        if cutlass.const_expr(not use_geom):
+                            res_h = cutlass.select_(fok_h, res_h, init_fill)
+                        if cutlass.const_expr(h_slot == 0):
+                            out0_v = res_h
+                        else:
+                            out1_v = res_h
 
-            out0_t[y, col] = out0_v
-            out1_t[y, col] = out1_v
+                out0_t[y, col] = out0_v
+                out1_t[y, col] = out1_v
 
     @cute.jit
     def _cute_mvs_eval_cost_pair_launch(
@@ -964,11 +1320,16 @@ if _HAS_CUTE_IMPORT:
         n_batch = batch_size_from_shape(batch_shape)
         H_half = g_out0.shape[-2]
         W_half = g_out0.shape[-1]
-        grid_x = (W_half + 15) // 16
+        coop_dual = radius >= 5
+        grid_x = (W_half + 7) // 8 if cutlass.const_expr(coop_dual) else (W_half + 15) // 16
         grid_y = (H_half + 7) // 8
         side = 2 * radius + 1
         use_smem_tk = (k_eff != S) and (k_eff > 4)
-        min_b = 6 if cutlass.const_expr(not use_geom and side <= 5 and not use_smem_tk) else 4
+        min_b = (
+            2
+            if cutlass.const_expr(radius >= 6)
+            else (6 if cutlass.const_expr(not use_geom and side <= 5 and not use_smem_tk) else 4)
+        )
         _cute_mvs_eval_cost_pair_kernel(
             g_d0, g_n0, g_d1, g_n1, g_rays, g_xs, g_wn, g_wrh, g_rok, g_refK,
             g_srcg, g_srcK, g_R, g_t, g_sidx, g_gpar, g_shw, g_sval, g_sdep,
@@ -997,14 +1358,16 @@ def cute_mvs_precompute_ref_bilateral(
     r = int(radius)
     st = int(step)
     side = 2 * r + 1
-    inv_2ss2_arr = jnp.asarray(1.0 / (2.0 * sigma_spatial * sigma_spatial), dtype=jnp.float32)
+    sig_sp_raw = jnp.asarray(sigma_spatial, dtype=jnp.float32)
+    sig_sp_arr = jnp.where(sig_sp_raw > jnp.float32(0.0), sig_sp_raw, jnp.float32(float(r)))
+    inv_2ss2_arr = jnp.float32(1.0) / (jnp.float32(2.0) * sig_sp_arr * sig_sp_arr)
     inv_2sc2_arr = jnp.asarray(1.0 / (2.0 * sigma_color * sigma_color), dtype=jnp.float32)
 
     if (
         has_cute_dsl()
         and not _is_ad_tracing(ref_gray_c)
         and ref_gray_c.dtype == jnp.float32
-        and 1 <= r <= 5
+        and 1 <= r <= 6
         and W_half >= 1
     ):
         sig_2 = jnp.stack([inv_2ss2_arr, inv_2sc2_arr])
@@ -1029,7 +1392,7 @@ def cute_mvs_precompute_ref_bilateral(
     dx_off_f = dx_off_i.astype(jnp.float32)
     dy_off_f = dy_off_i.astype(jnp.float32)
     dist2 = dx_off_f * dx_off_f + dy_off_f * dy_off_f
-    w_spatial = jnp.exp(-dist2 / (2.0 * sigma_spatial * sigma_spatial))
+    w_spatial = jnp.exp(-dist2 / (jnp.float32(2.0) * sig_sp_arr * sig_sp_arr))
 
     ys_act_i = jnp.arange(H, dtype=jnp.int32)[:, None]
     cols_half = jnp.arange(W_half, dtype=jnp.int32)[None, :]
@@ -1154,7 +1517,7 @@ def cute_mvs_eval_cost_pair(
     src_valid: jnp.ndarray | None = None,
     src_quads: jnp.ndarray | None = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray] | None:
-    """Fused 8x16 2D CTA CuTe DSL PatchMatch MVS pair cost evaluator (returns ``None`` if unsupported)."""
+    """Fused 2D CTA CuTe DSL PatchMatch MVS pair cost evaluator (``radius`` 1..6; returns ``None`` if unsupported)."""
     H_half, W_half = int(depth0.shape[0]), int(depth0.shape[1])
     _pool_n, Hs, Ws = int(src_grays_c.shape[0]), int(src_grays_c.shape[1]), int(src_grays_c.shape[2])
     S = int(src_Ks.shape[0])
@@ -1176,7 +1539,7 @@ def cute_mvs_eval_cost_pair(
         or src_grays_c.dtype != jnp.float16
         or (use_geom and src_depths.dtype != jnp.float32)
         or r < 1
-        or r > 4
+        or r > 6
         or S < 1
         or k_eff < 1
         or k_eff > 8

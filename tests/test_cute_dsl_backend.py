@@ -433,6 +433,115 @@ def test_cute_mvs_precompute_propagate_and_eval_cost_pair():
             np.testing.assert_allclose(np.asarray(c_g1), np.asarray(m_g1), atol=2e-3, rtol=1e-4)
 
 
+def _check_mvs_coop_dual_case(r: int, H: int, W: int, S: int, top_k: int, use_geom: bool, *, on_gpu: bool) -> None:
+    rng = np.random.default_rng(100 + r * 10 + int(use_geom))
+    W_half = (W + (W % 2)) // 2
+    ref_gray = jnp.asarray(rng.uniform(0.05, 0.95, (H, W)).astype(np.float32))
+
+    with kernel_backend("xla"):
+        x_wn, x_wrh, x_ok = mosaic_mvs_precompute_ref_bilateral(ref_gray, r, 1, -1.0, 0.2)
+        # Explicit sigma_spatial = float(r) must match sigma_spatial = -1.0 identically
+        x_wn_exp, x_wrh_exp, x_ok_exp = mosaic_mvs_precompute_ref_bilateral(ref_gray, r, 1, float(r), 0.2)
+    np.testing.assert_array_equal(np.asarray(x_wn), np.asarray(x_wn_exp))
+    np.testing.assert_array_equal(np.asarray(x_wrh), np.asarray(x_wrh_exp))
+    np.testing.assert_array_equal(np.asarray(x_ok), np.asarray(x_ok_exp))
+
+    c_wn, c_wrh, c_ok = jax.jit(
+        lambda g: cute_mvs_precompute_ref_bilateral(g, r, 1, -1.0, 0.2)
+    )(ref_gray)
+    np.testing.assert_allclose(np.asarray(c_wn), np.asarray(x_wn), atol=2e-3, rtol=1e-3)
+    np.testing.assert_allclose(np.asarray(c_wrh), np.asarray(x_wrh), atol=2e-3, rtol=1e-3)
+    np.testing.assert_array_equal(np.asarray(c_ok), np.asarray(x_ok))
+
+    if has_mosaic_gpu():
+        with kernel_backend("mosaic"):
+            m_wn, m_wrh, m_ok = jax.jit(
+                lambda g: mosaic_mvs_precompute_ref_bilateral(g, r, 1, -1.0, 0.2)
+            )(ref_gray)
+        np.testing.assert_allclose(np.asarray(m_wn), np.asarray(x_wn), atol=2e-3, rtol=1e-3)
+        np.testing.assert_allclose(np.asarray(m_wrh), np.asarray(x_wrh), atol=2e-3, rtol=1e-3)
+        np.testing.assert_array_equal(np.asarray(m_ok), np.asarray(x_ok))
+        if has_cute_dsl():
+            np.testing.assert_array_equal(np.asarray(m_wn), np.asarray(c_wn))
+            np.testing.assert_array_equal(np.asarray(m_wrh), np.asarray(c_wrh))
+
+    if not on_gpu:
+        return
+
+    d0 = jnp.asarray(rng.uniform(3.0, 8.0, (H, W_half)).astype(np.float32))
+    d1 = jnp.asarray(rng.uniform(3.0, 8.0, (H, W_half)).astype(np.float32))
+    n0 = jnp.broadcast_to(jnp.array([0.05, -0.05, -0.9975], jnp.float32), (H, W_half, 3))
+    n1 = jnp.broadcast_to(jnp.array([-0.08, 0.04, -0.996], jnp.float32), (H, W_half, 3))
+    ys = jnp.arange(H, dtype=jnp.float32)[:, None]
+    xs_i = 2 * jnp.arange(W_half, dtype=jnp.int32)[None, :] + (jnp.arange(H, dtype=jnp.int32)[:, None] & 1)
+    ref_K = jnp.array([[300.0, 0.0, W * 0.5], [0.0, 300.0, H * 0.5], [0.0, 0.0, 1.0]], jnp.float32)
+    rays = jnp.stack(
+        [
+            (xs_i.astype(jnp.float32) - ref_K[0, 2]) / ref_K[0, 0],
+            jnp.broadcast_to((ys - ref_K[1, 2]) / ref_K[1, 1], (H, W_half)),
+            jnp.ones((H, W_half), jnp.float32),
+        ],
+        axis=-1,
+    )
+    src_g = jnp.asarray(rng.uniform(0.05, 0.95, (S, H, W)).astype(np.float16))
+    src_q = pack_mvs_src_quads(src_g)
+    src_Ks = jnp.broadcast_to(ref_K[None], (S, 3, 3))
+    R_rels = jnp.broadcast_to(jnp.eye(3, dtype=jnp.float32)[None], (S, 3, 3))
+    t_rels = jnp.stack([jnp.linspace(-0.2, 0.2, S), jnp.zeros(S), jnp.zeros(S)], axis=-1).astype(jnp.float32)
+    src_d = jnp.full((S, H, W), 5.0, jnp.float32) if use_geom else None
+
+    m_res = None
+    if has_mosaic_gpu():
+        with kernel_backend("mosaic"):
+            m_res = jax.jit(
+                lambda a, b, c, d: mosaic_mvs_eval_cost_pair(
+                    a, b, c, d, rays, xs_i, x_wn[0], x_wrh[0], x_ok[0], ref_K,
+                    src_g, src_Ks, R_rels, t_rels, src_d,
+                    radius=r, step=1, top_k_views=top_k, geom_weight=0.3, geom_max_cost=3.0, src_quads=src_q,
+                )
+            )(d0, n0, d1, n1)
+        assert m_res is not None
+        # Quad 4-way MLP path must match non-quad Mosaic path bit-closely
+        with kernel_backend("mosaic"):
+            m_nq = jax.jit(
+                lambda a, b, c, d: mosaic_mvs_eval_cost_pair(
+                    a, b, c, d, rays, xs_i, x_wn[0], x_wrh[0], x_ok[0], ref_K,
+                    src_g, src_Ks, R_rels, t_rels, src_d,
+                    radius=r, step=1, top_k_views=top_k, geom_weight=0.3, geom_max_cost=3.0, src_quads=None,
+                )
+            )(d0, n0, d1, n1)
+        assert m_nq is not None
+        np.testing.assert_allclose(np.asarray(m_res[0]), np.asarray(m_nq[0]), atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(np.asarray(m_res[1]), np.asarray(m_nq[1]), atol=1e-4, rtol=1e-4)
+
+    if has_cute_dsl():
+        c_res = jax.jit(
+            lambda a, b, c, d: cute_mvs_eval_cost_pair(
+                a, b, c, d, rays, xs_i, x_wn[0], x_wrh[0], x_ok[0], ref_K,
+                src_g, src_Ks, R_rels, t_rels, src_d,
+                radius=r, step=1, top_k_views=top_k, geom_weight=0.3, geom_max_cost=3.0, src_quads=src_q,
+            )
+        )(d0, n0, d1, n1)
+        assert c_res is not None
+        if m_res is not None:
+            np.testing.assert_allclose(np.asarray(c_res[0]), np.asarray(m_res[0]), atol=2e-4, rtol=1e-4)
+            np.testing.assert_allclose(np.asarray(c_res[1]), np.asarray(m_res[1]), atol=2e-4, rtol=1e-4)
+
+
+def test_mvs_colmap_radius5_radius6_coop_dual_parity():
+    """Verify native r=5 (11x11, COLMAP default) & r=6 (13x13) coop_dual MVS kernels and sigma_spatial<=0."""
+    on_gpu = has_mosaic_gpu() or has_cute_dsl()
+    cases = (
+        # On GPU, exercise >=8x8 CTA grids (2D planar-snake swizzling), border tiles, S=20, and k>4 SMEM Top-K
+        [(5, 131, 260, 20, 4, False), (5, 131, 260, 20, 4, True), (5, 53, 122, 10, 6, False), (6, 53, 122, 8, 4, False)]
+        if on_gpu
+        else [(5, 21, 34, 4, 4, False), (6, 21, 34, 4, 4, True)]
+    )
+    for r, H, W, S, top_k, use_geom in cases:
+        _check_mvs_coop_dual_case(r, H, W, S, top_k, use_geom, on_gpu=on_gpu)
+
+
+
 # ---------------------------------------------------------------------------
 # CASPAR BA camera-tiled kernels
 # ---------------------------------------------------------------------------

@@ -102,15 +102,30 @@ Environment: Same idle **NVIDIA A100 80GB PCIe** (`sm_80`, CUDA 13.5, `jax[cuda1
 | `match_descriptors_top2` (FP16 TC, `cross=F`) | `8192×8192×128` | **`0.1457 ms`** *(0 B, `plgpu.mma`)* | `0.1550 ms` *(was `0.2552`, zero-HBM)* | **0.94×** | **`0.00e+00`** *(0/8192)* |
 | `pnp_msac_scores` | `1024×1024` | **`0.0176 ms`** *(0 B)* | `0.0183 ms` | **0.96×** | `0.00e+00` |
 | `local_correlation_nhwc` (RoMa v2) | `2×64×64×128, r=3` | **`0.0739 ms`** *(0 B)* | `0.0750 ms` | **0.99×** | `1.69e-07` |
-| `mvs_precompute_ref_bilateral` | `532×800, r=2` | **`0.0414 ms`** *(0 B)* | `0.0425 ms` | **0.97×** | `0.00e+00` |
+| `mvs_precompute_ref_bilateral` | `532×800, r=2` / `1803×2400, r=5` | **`0.0414 ms`** / **`1.80 ms`** *(0 B)* | `0.0425 ms` / `1.86 ms` | **0.97×** | `0.00e+00` |
 | `mvs_propagate_planes_8nb` | `2×532×400` | **`0.0334 ms`** *(0 B)* | **`0.0334 ms`** | **1.00×** | `2.38e-07` |
-| `mvs_eval_cost_pair` (photo) | `532×400, S=8, k=4` | `0.4055 ms` *(0 B)* | **`0.3780 ms`** | `1.07×` | `3.25e-05` |
-| `mvs_eval_cost_pair` (geom) | `532×400, S=8, k=4` | **`0.4283 ms`** *(0 B)* | `0.4343 ms` | **0.99×** | `3.15e-05` |
+| `mvs_eval_cost_pair` (photo, `r=2`) | `532×400, S=8, k=4` | `0.4055 ms` *(0 B)* | **`0.3780 ms`** | `1.07×` | `3.25e-05` |
+| `mvs_eval_cost_pair` (geom, `r=2`) | `532×400, S=8, k=4` | **`0.4283 ms`** *(0 B)* | `0.4343 ms` | **0.99×** | `3.15e-05` |
+| `mvs_eval_cost_pair` (photo, `r=5` 11×11 `coop_dual`) | `1803×1200, S=20, k=4` | `36.84 ms` *(0 B, 30.25 KB SMEM)* | **`35.19 ms`** *(298B taps/s)* | `1.05×` | `1.56e-05` |
+| `mvs_eval_cost_pair` (geom, `r=5` 11×11 `coop_dual`) | `1803×1200, S=20, k=4` | `37.87 ms` *(0 B, 30.25 KB SMEM)* | **`36.42 ms`** *(2D snake + 4-MLP)* | `1.04×` | `1.56e-05` |
 | `caspar_tiled_bc_linearize` | `102.4k obs` | **`0.0140 ms`** *(0 B)* | `0.0146 ms` | **0.96×** | `1.63e-07` |
 | `caspar_tiled_schur_precond` | `102.4k obs` | **`0.0133 ms`** *(0 B)* | `0.0134 ms` | **1.00×** | `1.68e-07` |
 | `caspar_tiled_schur_fwd` | `102.4k obs` | **`0.0112 ms`** *(0 B)* | `0.0126 ms` | **0.89×** | `0.00e+00` |
 | `caspar_tiled_schur_bwd` | `102.4k obs` | **`0.0110 ms`** *(0 B)* | `0.0127 ms` | **0.87×** | `1.59e-07` |
 | `ldlt_solve_f64` (50-iter loop, `D=16 / 48 / 66`) | `D×D` FP64 SPD | **`0.78 / 2.39 / 4.01 ms`** *(vs cuSOLVER `3.28 / 3.66 / 5.66 ms`)* | `1.00 / 2.54 / 4.08 ms` | **0.78–0.98×** | `< 1e-14` |
+
+### 3. COLMAP 4.2.1 `Quality::HIGH` Default High-Resolution Dense End-to-End (A100 80GB, Sceaux Castle)
+
+Zero-override default `PipelineConfig()` (`SIFT max_image_size=3200, max_num_features=8192`; `MVS max_image_size=2400 → 2400×1803`, `window_radius=5` 11×11, `window_step=1`, `num_iterations=5`, `num_src_images=20`, `geom_consistency=True (w=0.3, max=3.0)`, `ncc_sigma_color=0.2`, `ncc_sigma_spatial=-1 → 5.0`; `Fusion min_num_consistent=4` i.e. 5 total views incl. ref, `max_reproj_error=2.0`, `max_depth_error=0.01`, `max_normal_error_deg=10.0`, `min_triangulation_angle_deg=3.0`):
+
+| Metric (Sceaux Castle `11 × 2832×2128 → 2400×1803`) | Pallas Mosaic GPU (steady) | NVIDIA CuTe DSL (steady) | Notes |
+| --- | :---: | :---: | --- |
+| **Sparse SfM (SIFT + Match + Verify + Inc SfM)** | `1.05 s` (`6,411` pts / `0.381 px`) | **`0.85 s`** (`6,411` pts / `0.381 px`) | Exact 11/11 dual-backend sparse parity |
+| **Image Undistortion (`2400×1803`)** | **`0.312 s`** | `0.331 s` | Reuses Stage-1 decoded RGBs |
+| **PatchMatch MVS (`r=5` 11×11 `coop_dual` + 4-MLP)** | `13.76 s` | **`12.35 s`** | Zero XLA fallback; matching per-view median cost |
+| **Stereo Fusion (`min_num_consistent=4` = 5 views)** | **`0.897 s`** (`982,284` pts) | `0.899 s` (**`982,777` pts**) | Mean `6.45` consistent source views (`7.45` total) |
+| **Poisson Meshing** | **`0.122 s`** (`79,568` faces) | `0.126 s` (`79,564` faces) | `60.6K` vertices |
+| **Total End-to-End (incl. ~1 GB dense maps & PLY write)** | `24.99 s` *(compute `16.14 s`)* | **`20.71 s`** *(compute **`14.56 s`**)* | Out-of-the-box ~1M clean high-res dense points |
 
 > **† Zero-DCE All-Leaves Methodology & Precision Note**: The device-side `jax.lax.fori_loop` harness sums every non-None output leaf to prevent XLA dead-code elimination. On FP16 descriptor matching, both Mosaic GPU (`plgpu.mma`) and CuTe DSL (`mma.sync.m16n8k16`) now reduce directly from FP32 Tensor Core accumulators without HBM truncation (**`0.00e+00`** diff between backends and **`0/4096`** index mismatches vs exact FP32). All Mosaic GPU kernels report **`0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`** under `MOSAIC_GPU_DUMP_PTXAS=1`, all `Lane` kernels remain strictly `sm_75`-legal, and all 4 new Hopper/Blackwell TMA & Cluster Multicast kernels verify clean lowering on `(9,0)`/`(10,0)`/`(12,0)` and zero races under `InterpretGPUParams(detect_races=True)`.
 

@@ -420,26 +420,26 @@ class SfMConfig(ConfigBase):
 
 @dataclass(frozen=True)
 class MVSConfig(ConfigBase):
-    """Configuration for pure JAX-CUDA PatchMatch Multi-View Stereo."""
+    """Configuration for pure JAX-CUDA PatchMatch Multi-View Stereo (COLMAP 4.2.1 High Quality)."""
 
-    max_image_size: int = 800
-    num_src_images: int = 6
-    window_radius: int = 3  # 7x7 patch (strided or full)
-    window_step: int = 1
-    num_iterations: int = 5
+    max_image_size: int = 2400  # COLMAP 4.2.1 Quality::HIGH default (<=0 for unlimited / Extreme)
+    num_src_images: int = 20  # COLMAP workspace.cc __auto__, 20
+    window_radius: int = 5  # COLMAP PatchMatchOptions::window_radius = 5 (11x11 patch)
+    window_step: int = 1  # COLMAP PatchMatchOptions::window_step = 1
+    num_iterations: int = 5  # COLMAP PatchMatchOptions::num_iterations = 5
     multiscale: bool = True
-    geom_consistency: bool = True
+    geom_consistency: bool = True  # COLMAP PatchMatchOptions::geom_consistency = true
     geom_consistency_iters: int = 2
-    geom_consistency_weight: float = 0.3
-    geom_consistency_max_cost: float = 3.0
-    ncc_sigma_color: float = 0.2
-    ncc_sigma_spatial: float = 2.0
-    min_tri_angle_deg: float = 2.0
+    geom_consistency_weight: float = 0.3  # COLMAP geom_consistency_regularizer = 0.3
+    geom_consistency_max_cost: float = 3.0  # COLMAP geom_consistency_max_cost = 3.0
+    ncc_sigma_color: float = 0.2  # COLMAP PatchMatchOptions::sigma_color = 0.2
+    ncc_sigma_spatial: float = -1.0  # COLMAP sigma_spatial = -1 (<=0 resolves to float(window_radius))
+    min_tri_angle_deg: float = 1.0  # COLMAP PatchMatchOptions::min_triangulation_angle = 1.0
     max_tri_angle_deg: float = 60.0
     depth_min_percentile: float = 2.0
     depth_max_percentile: float = 98.0
     depth_margin: float = 0.25
-    top_k_views: int = 3
+    top_k_views: int = 4  # Occlusion-robust Top-K mean (matches 4 consistent source views; register-resident)
     cache_size_gb: float = 0.0  # >0 enables disk-backed LRU streaming cache for 500+ views
     mask_path: Optional[str] = None  # optional binary foreground mask directory
     seed: int = 7
@@ -447,14 +447,14 @@ class MVSConfig(ConfigBase):
 
 @dataclass(frozen=True)
 class FusionConfig(ConfigBase):
-    """Configuration for GPU Multi-View Stereo Fusion."""
+    """Configuration for GPU Multi-View Stereo Fusion (COLMAP 4.2.1 StereoFusionOptions)."""
 
-    min_num_consistent: int = 2
-    max_reproj_error: float = 2.0  # pixels
-    max_depth_error: float = 0.01  # relative depth error
-    max_normal_error_deg: float = 10.0  # degrees
+    min_num_consistent: int = 4  # consistent source views excluding ref (1 ref + 4 src == COLMAP min_num_pixels = 5)
+    max_reproj_error: float = 2.0  # pixels (COLMAP StereoFusionOptions::max_reproj_error = 2.0)
+    max_depth_error: float = 0.01  # relative depth error (COLMAP max_depth_error = 0.01)
+    max_normal_error_deg: float = 10.0  # degrees (COLMAP max_normal_error = 10.0)
     max_ncc_cost: float = 0.55  # cost = 1 - NCC in [0, 2]; < 0.55 means NCC > 0.45
-    min_triangulation_angle_deg: float = 3.0
+    min_triangulation_angle_deg: float = 3.0  # COLMAP filter_min_triangulation_angle = 3.0
     check_src_cost: bool = True  # bidirectional src_cost <= max_ncc_cost filter
     deduplicate: bool = True  # cross-view visited-pixel + adaptive GSD voxel dedup
     voxel_gsd_factor: float = 1.5  # auto 3D voxel size = factor * median(depth / fx) when deduplicate=True

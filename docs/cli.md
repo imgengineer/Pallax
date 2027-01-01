@@ -146,7 +146,7 @@ pallax serve --socket /tmp/pallax.sock --shutdown
 pallax extract --images imgs --workspace ws --masks masks --single-camera-per-folder --sift.max_num_features 8192
 pallax match   --images imgs --workspace ws --match.mode vocab_tree --match.guided_matching 1
 pallax sfm     --images imgs --workspace ws --mapper global
-pallax dense   --images imgs --workspace ws --mesher tsdf --masks masks --mvs.max_image_size 800
+pallax dense   --images imgs --workspace ws --mesher tsdf --masks masks --mvs.max_image_size 2400
 ```
 
 ### `ba`（独立光束法平差）

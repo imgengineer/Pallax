@@ -89,10 +89,10 @@ pallax model orient --input ws/sparse_merged --output ws/sparse_aligned
 
 ### 9. 稠密点云太密、太噪或室外包围盒被拉大怎么办？
 
-`pallax` 默认已开启跨视角去重（`fusion.deduplicate=True`）与视差角过滤（`fusion.min_triangulation_angle_deg=3.0`）：
-- **噪点过多 / 远景拉大包围盒**：调高 `--fusion.min_triangulation_angle_deg 4.0`、提高 `--fusion.min_num_consistent 3`，或传入 `--fusion.bounding_box xmin,ymin,zmin,xmax,ymax,zmax`。
+`pallax` 默认严格对齐官方 **COLMAP 4.2.1 `Quality::HIGH`** 稠密配置（`mvs.max_image_size=2400`、`mvs.window_radius=5`、`mvs.num_src_images=20`、`fusion.min_num_consistent=4` 即含参考帧共 5 视角一致、`fusion.min_triangulation_angle_deg=3.0` 与跨视角去重 `fusion.deduplicate=True`）：
+- **噪点过多 / 远景拉大包围盒**：调高 `--fusion.min_triangulation_angle_deg 4.0`、提高 `--fusion.min_num_consistent 5`（含参考帧 6 视角），或传入 `--fusion.bounding_box xmin,ymin,zmin,xmax,ymax,zmax`。
 - **想进一步抽稀得到干净点云**：显式指定 `--fusion.voxel_size 0.02`（覆盖自动 GSD 体素合并）。
-- **弱纹理墙面点太少**：调低 `--fusion.min_num_consistent 2` 或 `--fusion.min_triangulation_angle_deg 2.0`，并确保 `--mvs.geom_consistency 1`。
+- **弱纹理墙面或视角偏少导致点太少**：调低 `--fusion.min_num_consistent 2`（含参考帧 3 视角）或 `--fusion.min_triangulation_angle_deg 2.0`，并确保 `--mvs.geom_consistency 1`。
 
 ---
 
@@ -100,7 +100,7 @@ pallax model orient --input ws/sparse_merged --output ws/sparse_aligned
 
 - 启动前设置 `XLA_PYTHON_CLIENT_PREALLOCATE=false`。
 - 设置 `--mvs.cache_size_gb 2.0 --fusion.cache_size_gb 2.0` 开启 `DiskLRUArrayCache` 磁盘流式缓存。
-- 适当降低 `--mvs.max_image_size`（如 `640` 或 `480`）。
+- 默认 `--mvs.max_image_size 2400 --mvs.window_radius 5` 面向高质量重建；显存有限或快速预览时可降低分辨率与窗口半径（如 `--mvs.max_image_size 800 --mvs.window_radius 3` 或 `640` / `480`）。
 - 超大规模 BA 开启 `BAConfig(matrix_free_jvp=True)` 或 `BAConfig(backend="caspar")`，可大幅降低雅可比显存峰值。
 
 ---

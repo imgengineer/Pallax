@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -9,6 +11,7 @@ import numpy as np
 from pallax.geometry.camera import Camera, project_cam_points
 from pallax.config import (
     FusionConfig,
+    MVSConfig,
     MatchConfig,
     PnPConfig,
     SfMConfig,
@@ -159,9 +162,36 @@ def test_colmap_421_default_parameters():
     assert sfm.local_ba.refine_extra_params is True
     assert sfm.global_ba.max_iterations == 50
 
+    mvs = MVSConfig()
+    assert mvs.max_image_size == 2400
+    assert mvs.num_src_images == 20
+    assert mvs.window_radius == 5
+    assert mvs.window_step == 1
+    assert mvs.num_iterations == 5
+    assert mvs.geom_consistency is True
+    assert mvs.geom_consistency_weight == 0.3
+    assert mvs.geom_consistency_max_cost == 3.0
+    assert mvs.ncc_sigma_color == 0.2
+    assert mvs.ncc_sigma_spatial == -1.0
+    assert mvs.min_tri_angle_deg == 1.0
+    assert mvs.top_k_views == 4
+
+    from pallax.dense.mvs.runner import _resolve_ncc_sigma_spatial
+    from pallax.geometry.undistort import undistort_reconstruction, undistort_view, undistort_views_batch
+
+    assert _resolve_ncc_sigma_spatial(mvs, 5) == 5.0
+    assert _resolve_ncc_sigma_spatial(MVSConfig(ncc_sigma_spatial=0.0), 3) == 3.0
+    assert _resolve_ncc_sigma_spatial(MVSConfig(ncc_sigma_spatial=2.5), 5) == 2.5
+    assert inspect.signature(undistort_reconstruction).parameters["max_image_size"].default == 2400
+    assert inspect.signature(undistort_views_batch).parameters["max_image_size"].default == 2400
+    assert inspect.signature(undistort_view).parameters["max_image_size"].default == 2400
+
     fus = FusionConfig()
+    assert fus.min_num_consistent == 4
+    assert fus.max_reproj_error == 2.0
     assert fus.max_depth_error == 0.01
     assert fus.max_normal_error_deg == 10.0
+    assert fus.min_triangulation_angle_deg == 3.0
 
     gsfm = GlobalSfMConfig()
     assert gsfm.min_pair_inliers == 15
