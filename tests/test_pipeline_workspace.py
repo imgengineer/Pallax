@@ -331,3 +331,21 @@ def test_sift_masks_and_single_camera_per_folder(tmp_path):
     # Verify load_view_mask utility directly
     m_arr = load_view_mask(masks, "cam0/b.png", 192, 256)
     assert m_arr is not None and m_arr.shape == (192, 256) and not bool(m_arr[:, :128].any()) and bool(m_arr[:, 128:].all())
+
+
+def test_compact_meta_rgb_bounds_large_dataset_memory() -> None:
+    from pallax.pipeline import _compact_meta_rgb
+
+    big = np.full((2400, 3200, 3), 123, dtype=np.uint8)
+    kept = _compact_meta_rgb(big, keep_full=True)
+    assert kept is big
+
+    thumb = _compact_meta_rgb(big, keep_full=False)
+    assert thumb is not None
+    assert thumb.base is None  # independent copy, does not retain 23 MB parent buffer
+    assert thumb.flags["C_CONTIGUOUS"]
+    assert max(thumb.shape[:2]) <= 256
+    assert thumb.nbytes < 250_000
+    assert int(thumb[0, 0, 0]) == 123
+    assert _compact_meta_rgb(None, keep_full=False) is None
+

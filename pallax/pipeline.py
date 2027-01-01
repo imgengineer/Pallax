@@ -163,6 +163,27 @@ def _effective_match_config(cfg: PipelineConfig) -> MatchConfig:
     return cfg.effective_match_config()
 
 
+_MAX_STAGE1_RGB_CACHE_BYTES = 2 * 1024**3  # cap full-res Stage-1 RGB reuse to 2 GiB
+_SPARSE_COLOR_THUMB_MAX_DIM = 256
+
+
+def _compact_meta_rgb(
+    rgb: Optional[np.ndarray],
+    *,
+    keep_full: bool,
+    max_thumb_dim: int = _SPARSE_COLOR_THUMB_MAX_DIM,
+) -> Optional[np.ndarray]:
+    """Keep full RGB for bounded Stage-5 dense reuse, else a contiguous <=256px thumbnail for SfM point coloring."""
+    if rgb is None or keep_full or rgb.ndim < 2:
+        return rgb
+    h, w = int(rgb.shape[0]), int(rgb.shape[1])
+    lim = max(1, int(max_thumb_dim))
+    step = max(1, (max(h, w) + lim - 1) // lim)
+    if step <= 1:
+        return rgb
+    return np.ascontiguousarray(rgb[::step, ::step])
+
+
 def _load_stored_features(
     db_path: Path,
     img_dir: Path,
@@ -195,8 +216,13 @@ def _load_stored_features(
         } or None
     match_cfg = _effective_match_config(cfg)
     retrieve = run_matching and match_cfg.mode == "dino"
-    # Decode at DINO resolution when images are only needed for retrieval (not sparse coloring)
-    decode_size = cfg.dino.max_image_size if (retrieve and not run_sparse) else cfg.sift.max_image_size
+    # Avoid decoding thousands of 3200px RGB images when only sparse 3D point coloring is needed
+    if retrieve:
+        decode_size = cfg.dino.max_image_size
+    elif run_sparse and (not cfg.run_dense or len(images) > 64):
+        decode_size = _SPARSE_COLOR_THUMB_MAX_DIM
+    else:
+        decode_size = cfg.sift.max_image_size
     metas = load_image_metas(
         images,
         img_dir if run_sparse or retrieve else None,
@@ -343,6 +369,7 @@ def _extract_features(
     else:
         decode_max_size = cfg.sift.max_image_size
 
+    full_rgb_bytes = 0
     for sample in iter_feature_images(
         image_paths,
         image_root=img_dir,
@@ -407,7 +434,15 @@ def _extract_features(
                     "disable shared_camera/single_camera_per_folder for mixed-resolution images."
                 )
 
-        image_metas[iid] = ImageMeta(iid, sample.name, cid, rgb_res if run_sparse else None)
+        meta_rgb: Optional[np.ndarray] = None
+        if run_sparse and rgb_res is not None:
+            keep_full = bool(
+                cfg.run_dense and (full_rgb_bytes + int(rgb_res.nbytes) <= _MAX_STAGE1_RGB_CACHE_BYTES)
+            )
+            if keep_full:
+                full_rgb_bytes += int(rgb_res.nbytes)
+            meta_rgb = _compact_meta_rgb(rgb_res, keep_full=keep_full)
+        image_metas[iid] = ImageMeta(iid, sample.name, cid, meta_rgb)
 
         if streaming_queue is not None:
             if mode == "aliked" or aliked_ext is not None:
